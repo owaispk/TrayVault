@@ -1,0 +1,15 @@
+# Build output (rebuild with the dotnet publish command in README.md)
+bin/
+obj/
+publish/
+
+# IDE files
+.vs/
+*.user
+*.suo
+
+# Never commit a vault, a backup of one, or exported passwords
+*.dat
+*.dat.bak
+*.dat.tmp
+*.csv
