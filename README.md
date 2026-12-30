@@ -32,6 +32,13 @@ Everything happens in **one tray panel**. TrayVault never opens other windows, m
 - The tray panel runs the full height of the screen, with categories in a bar on the left (All, Favorites, then each category with its count). Click one, or press **Ctrl+↑/↓**, to show only that category. Type to search names, usernames and categories.
 - To rename a category or merge two, use Settings → Rename a category.
 
+## Windows Hello (fingerprint / face)
+Settings → **Unlock with Windows Hello** → type your master password → confirm with Windows Hello.
+After that the lock screen asks for your fingerprint or face as soon as the panel opens (Esc or Cancel falls back to the master password).
+- Windows Hello keeps a TrayVault key in this PC's TPM. It signs a random challenge only after a fingerprint, face or Hello PIN check; that signature unwraps the vault key stored in `vault.hello` (also DPAPI-protected). The file is useless on another PC or to an admin.
+- Your Windows Hello PIN also unlocks TrayVault (Windows always offers it).
+- Changing the master password asks for Windows Hello once more to keep it on. If Windows Hello is reset, TrayVault turns Hello unlock off and asks for the master password.
+
 ## Security
 - Vault file: `%APPDATA%\TrayVault\vault.dat` (previous version kept as `vault.dat.bak`). Nothing goes to the cloud.
 - Encryption: AES-256-GCM with a key derived from your master password (PBKDF2-SHA256, 600,000 iterations), then wrapped again with Windows DPAPI for your account. So the file only opens on this PC, under your Windows account, **and** with your master password. An admin who copies the file can't read it without your master password.

@@ -13,3 +13,4 @@ publish/
 *.dat.bak
 *.dat.tmp
 *.csv
+*.hello

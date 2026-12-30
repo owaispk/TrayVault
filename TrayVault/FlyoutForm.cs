@@ -35,13 +35,14 @@ sealed class FlyoutForm : Form
     // locked / first-run view
     readonly Canvas _lockedView = new() { Dock = DockStyle.Fill };
     InputBox _password = null!, _confirm = null!;
-    PillButton _unlockButton = null!;
+    PillButton _unlockButton = null!, _helloButton = null!;
+    const string GHello = "\uE928";   // fingerprint
     string _lockError = "";
     int _failures;
     bool _working;   // a slow (PBKDF2) operation is running
 
     // pages
-    Page _editPage = null!, _revealPage = null!, _settingsPage = null!, _changePage = null!, _importPage = null!, _renamePage = null!;
+    Page _editPage = null!, _revealPage = null!, _settingsPage = null!, _changePage = null!, _importPage = null!, _renamePage = null!, _helloPage = null!;
 
     // animation
     readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 8 };
@@ -82,9 +83,10 @@ sealed class FlyoutForm : Form
         BuildChangePage();
         BuildImportPage();
         BuildRenamePage();
+        BuildHelloPage();
 
         Controls.Add(_toast);
-        foreach (var v in new Control[] { _listView, _lockedView, _editPage, _revealPage, _settingsPage, _changePage, _importPage, _renamePage })
+        foreach (var v in new Control[] { _listView, _lockedView, _editPage, _revealPage, _settingsPage, _changePage, _importPage, _renamePage, _helloPage })
         {
             _views.Add(v);
             Controls.Add(v);
@@ -173,6 +175,7 @@ sealed class FlyoutForm : Form
         _changeCurrent.Box.Clear();
         _changeNew.Box.Clear();
         _changeConfirm.Box.Clear();
+        _helloMaster.Box.Clear();
         _importArea.Box.Clear();
         DisarmDelete();
     }
@@ -371,6 +374,9 @@ sealed class FlyoutForm : Form
         _confirm = new InputBox(Theme.GKey, "Type it again", secret: true);
         _unlockButton = new PillButton("Unlock", primary: true);
         _unlockButton.Click += (_, _) => TryUnlock();
+        _helloButton = new PillButton("Unlock with Windows Hello", primary: false, GHello);
+        _helloButton.Click += (_, _) => UnlockWithHello(auto: false);
+        _lockedView.Controls.Add(_helloButton);
         var exit = new IconButton("\uE7E8", "Exit TrayVault", _tips) { Size = new Size(S(36), S(36)) };
         exit.Click += (_, _) => { ExitRequested = true; Dismiss(); };
         _lockedView.Controls.Add(_password);
@@ -384,6 +390,8 @@ sealed class FlyoutForm : Form
     int LockedTop => Math.Max(S(40), (_lockedView.Height - S(Setup ? 470 : 400)) / 2);
     int LockedWidth => Math.Min(S(360), _lockedView.Width - S(72));
     int ButtonY => Setup ? S(350) : S(280);
+    bool HelloOnLock => !Setup && _vault.HelloEnabled;
+    int ErrorY => ButtonY + S(HelloOnLock ? 102 : 52);
 
     void LayoutLocked()
     {
@@ -392,6 +400,8 @@ sealed class FlyoutForm : Form
         _password.SetBounds(x, top + S(Setup ? 246 : 226), w, S(40));
         _confirm.SetBounds(x, top + S(296), w, S(40));
         _unlockButton.SetBounds(x, top + ButtonY, w, S(40));
+        _helloButton.Visible = HelloOnLock;
+        _helloButton.SetBounds(x, top + ButtonY + S(50), w, S(40));
     }
 
     void PaintLocked(Graphics g, Canvas c)
@@ -407,7 +417,9 @@ sealed class FlyoutForm : Form
         string title = Setup ? "Welcome to TrayVault" : "TrayVault is locked";
         string text = Setup
             ? "Create a master password (at least 10 characters). You'll type it to unlock your passwords. If you forget it, they can't be recovered."
-            : "Enter your master password to see your passwords.";
+            : HelloOnLock
+                ? "Use Windows Hello, or enter your master password, to see your passwords."
+                : "Enter your master password to see your passwords.";
         TextRenderer.DrawText(g, title, Theme.Display(16), new Rectangle(0, top + S(124), c.Width, S(34)), Theme.Text,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         int w = Math.Max(LockedWidth, S(380));
@@ -415,7 +427,7 @@ sealed class FlyoutForm : Form
             TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
 
         if (_lockError.Length > 0)
-            TextRenderer.DrawText(g, _lockError, Theme.Ui(9.5f), new Rectangle((c.Width - w) / 2, top + ButtonY + S(52), w, S(70)), Theme.Danger,
+            TextRenderer.DrawText(g, _lockError, Theme.Ui(9.5f), new Rectangle((c.Width - w) / 2, top + ErrorY, w, S(70)), Theme.Danger,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
 
         var foot = new Rectangle(0, c.Height - S(44), c.Width, S(24));
@@ -486,6 +498,51 @@ sealed class FlyoutForm : Form
         _working = false;
         _unlockButton.Enabled = true;
         _unlockButton.Text = Setup ? "Create vault" : "Unlock";
+    }
+
+    /// <summary>Unlocks with Windows Hello. auto = started by opening the panel (a cancel then stays quiet).</summary>
+    async void UnlockWithHello(bool auto)
+    {
+        if (_working || !HelloOnLock) return;
+        _working = true;                 // also keeps the panel open while the Windows Hello prompt has focus
+        _unlockButton.Enabled = _helloButton.Enabled = false;
+        _helloButton.Text = "Waiting for Windows Hello…";
+        SetLockError("");
+        TopMost = false;                 // don't cover the Windows Hello prompt
+        string? error = null;
+        bool ok = false;
+        try
+        {
+            await _vault.UnlockWithHelloAsync();
+            ok = true;
+        }
+        catch (HelloException ex)
+        {
+            error = ex.Problem switch
+            {
+                HelloProblem.Canceled => auto ? null : "Windows Hello was cancelled. You can type your master password instead.",
+                HelloProblem.Reset => ex.Message + " Windows Hello unlock is now off — type your master password, then turn it on again in Settings.",
+                HelloProblem.Locked => "Windows Hello is locked after too many tries. Type your master password instead.",
+                _ => ex.Message + " Type your master password instead.",
+            };
+        }
+        catch (Exception ex) { error = ex.Message; }
+        if (IsDisposed) return;
+        TopMost = true;
+        _working = false;
+        _unlockButton.Enabled = _helloButton.Enabled = true;
+        _helloButton.Text = "Unlock with Windows Hello";
+        Activate();
+        if (ok)
+        {
+            _failures = 0;
+            VaultStateChanged?.Invoke();
+            ShowList();
+            return;
+        }
+        LayoutLocked();
+        SetLockError(error ?? "");
+        _password.Box.Focus();
     }
 
     void Shake()
@@ -816,8 +873,15 @@ sealed class FlyoutForm : Form
     // Settings page
     // =====================================================================
 
-    ToggleSwitch _startup = null!;
+    ToggleSwitch _startup = null!, _helloToggle = null!;
     bool _syncingStartup;
+
+    void SetToggle(ToggleSwitch t, bool on)
+    {
+        _syncingStartup = true;
+        t.Checked = on;
+        _syncingStartup = false;
+    }
 
     void BuildSettingsPage()
     {
@@ -825,6 +889,23 @@ sealed class FlyoutForm : Form
         p.AddLabel("Security", gap: 4);
         AddRow(p, Theme.GKey, "Change master password", "Choose a new master password for your vault", OpenChangeMaster, 6);
         AddRow(p, Theme.GLock, "Lock now", "Lock TrayVault until you type your master password again", LockNow, 8);
+        _helloToggle = new ToggleSwitch("Unlock with Windows Hello", false)
+            { Description = "Use your fingerprint, face or Windows Hello PIN instead of the master password" };
+        p.Add(_helloToggle, 8, _helloToggle.Measure);
+        _helloToggle.CheckedChanged += () =>
+        {
+            if (_syncingStartup) return;
+            if (_helloToggle.Checked)
+            {
+                SetToggle(_helloToggle, false);     // stays off until it's confirmed on the next page
+                OpenHello();
+            }
+            else
+            {
+                _vault.DisableHello();
+                ShowMessage("Windows Hello unlock is off. TrayVault will ask for your master password.", Toast.Kind.Info);
+            }
+        };
 
         p.AddLabel("Passwords", gap: 20);
         AddRow(p, "\uE8B5", "Import passwords", "Paste lines from a text file, notes or a browser CSV export", OpenImport, 6);
@@ -864,6 +945,7 @@ sealed class FlyoutForm : Form
         ClearSecrets();
         _syncingStartup = true;
         try { _startup.Checked = Startup.IsEnabled(); } catch { }
+        _helloToggle.Checked = _vault.HelloEnabled;
         _syncingStartup = false;
         Show(_settingsPage);
     }
@@ -911,20 +993,107 @@ sealed class FlyoutForm : Form
         _working = true;
         _changeGo.Enabled = false;
         _changeGo.Text = "Changing…";
-        string? error = null;
+        string? error = null, helloNote = null;
+        bool hello = _vault.HelloEnabled;
         try
         {
             if (!await Task.Run(() => _vault.VerifyMaster(current))) error = "That isn't your current master password.";
             else await Task.Run(() => _vault.ChangeMaster(next));
         }
         catch (Exception ex) { error = "Couldn't change the master password: " + ex.Message; }
+        if (error == null && hello && !IsDisposed)
+        {
+            // Windows Hello holds the old vault key; wrap the new one (Windows asks for your fingerprint, face or PIN).
+            _changeGo.Text = "Waiting for Windows Hello…";
+            TopMost = false;
+            try { await _vault.EnableHelloAsync(); }
+            catch (Exception ex)
+            {
+                _vault.DisableHello();
+                helloNote = (ex is HelloException { Problem: HelloProblem.Canceled } ? "Windows Hello was cancelled" : ex.Message.TrimEnd('.'))
+                            + ", so Windows Hello unlock is off. Turn it on again here.";
+            }
+            if (IsDisposed) return;
+            TopMost = true;
+            Activate();
+        }
         _working = false;
         if (IsDisposed) return;
         _changeGo.Enabled = true;
         _changeGo.Text = "Change password";
         if (error != null) { ShowMessage(error, Toast.Kind.Error); return; }
         OpenSettings();
-        ShowMessage("Master password changed.", Toast.Kind.Success);
+        ShowMessage(helloNote == null ? "Master password changed." : "Master password changed. " + helloNote,
+                    helloNote == null ? Toast.Kind.Success : Toast.Kind.Info);
+    }
+
+    // =====================================================================
+    // Turn on Windows Hello page
+    // =====================================================================
+
+    InputBox _helloMaster = null!;
+    PillButton _helloGo = null!;
+
+    void BuildHelloPage()
+    {
+        var p = _helloPage = new Page("Unlock with Windows Hello", "Settings", _tips, OpenSettings);
+        p.AddText("Open TrayVault with your fingerprint or face instead of typing your master password.", 10f, gap: 4);
+        p.AddLabel("Master password");
+        _helloMaster = p.AddInput(Theme.GKey, "Type your master password to confirm", secret: true);
+        p.AddText("Next, Windows asks for your fingerprint, face or PIN. TrayVault then keeps a copy of your vault key that " +
+                  "only Windows Hello on this PC can open. It never leaves this PC, and copying the vault file elsewhere won't open it.",
+                  9f, sub: true, gap: 14);
+        p.AddText("Good to know", 9.5f, bold: true, gap: 14);
+        p.AddText("• Your Windows Hello PIN also unlocks TrayVault — Windows always offers it as a fallback.\n" +
+                  "• Your master password always works too, and TrayVault asks for it if Windows Hello is reset.\n" +
+                  "• After you change your master password, Windows asks for Windows Hello once more to keep this on.",
+                  9f, sub: true, gap: 6);
+        _helloGo = Button("Turn on", true, 130, GHello);
+        var cancel = Button("Cancel", false, 100);
+        _helloGo.Click += (_, _) => EnableHello();
+        cancel.Click += (_, _) => OpenSettings();
+        p.SetButtons(null, _helloGo, cancel);
+        p.DefaultAction = EnableHello;
+    }
+
+    void OpenHello()
+    {
+        ClearSecrets();
+        Show(_helloPage, _helloMaster.Box);
+    }
+
+    async void EnableHello()
+    {
+        if (_working) return;
+        string master = _helloMaster.Box.Text;
+        if (master.Length == 0) { ShowMessage("Type your master password.", Toast.Kind.Error); return; }
+
+        _working = true;
+        _helloGo.Enabled = false;
+        _helloGo.Text = "Checking…";
+        string? error = null;
+        try
+        {
+            if (!await Task.Run(() => _vault.VerifyMaster(master))) error = "That isn't your master password.";
+            else if (!await WindowsHello.IsAvailableAsync())
+                error = "Windows Hello isn't set up on this PC. Set up a fingerprint, face or PIN in Windows Settings → Accounts → Sign-in options, then try again.";
+            else if (!IsDisposed)
+            {
+                _helloGo.Text = "Waiting…";
+                TopMost = false;
+                try { await _vault.EnableHelloAsync(); }
+                finally { if (!IsDisposed) { TopMost = true; Activate(); } }
+            }
+        }
+        catch (HelloException ex) when (ex.Problem == HelloProblem.Canceled) { error = "Windows Hello was cancelled, so it wasn't turned on."; }
+        catch (Exception ex) { error = "Couldn't turn on Windows Hello: " + ex.Message; }
+        _working = false;
+        if (IsDisposed) return;
+        _helloGo.Enabled = true;
+        _helloGo.Text = "Turn on";
+        if (error != null) { _helloMaster.Box.SelectAll(); ShowMessage(error, Toast.Kind.Error); return; }
+        OpenSettings();
+        ShowMessage("Windows Hello unlock is on. Next time, just use your fingerprint or face.", Toast.Kind.Success);
     }
 
     // =====================================================================
@@ -1101,6 +1270,7 @@ sealed class FlyoutForm : Form
         if (_current == _lockedView) _password.Box.Focus();
         else if (_current == _listView) _search.Box.Focus();
         if (!NoAnimation) { _animClock.Restart(); _animTimer.Start(); }
+        if (_current == _lockedView && HelloOnLock && !NoAutoClose) BeginInvoke(() => UnlockWithHello(auto: true));
     }
 
     void AnimateStep()
@@ -1181,6 +1351,7 @@ sealed class FlyoutForm : Form
             case "change": OpenChangeMaster(); break;
             case "import": OpenImport(); break;
             case "rename": OpenRename(); break;
+            case "hello": OpenHello(); break;
             case "toast": ShowList(); ShowMessage("“Office PC” saved.", Toast.Kind.Success); break;
         }
     }

@@ -93,6 +93,17 @@ public sealed class Vault
     /// <summary>Returns false on a wrong master password. Throws if the file is unreadable/corrupt.</summary>
     public bool TryUnlock(string masterPassword)
     {
+        var file = ReadFile();
+        byte[] key = Derive(masterPassword, file.Salt, file.Iterations);
+        if (TryOpen(file, key)) return true;
+        CryptographicOperations.ZeroMemory(key);
+        return false;
+    }
+
+    sealed record VaultFile(byte[] Header, byte[] Salt, int Iterations, byte[] Nonce, byte[] Tag, byte[] Cipher);
+
+    VaultFile ReadFile()
+    {
         byte[] blob;
         try
         {
@@ -113,18 +124,20 @@ public sealed class Vault
         byte[] header = blob[..HeaderLength];
         byte[] nonce = blob[p..(p + 12)]; p += 12;
         byte[] tag = blob[p..(p + 16)]; p += 16;
-        byte[] cipher = blob[p..];
+        return new VaultFile(header, salt, iterations, nonce, tag, blob[p..]);
+    }
 
-        byte[] key = Derive(masterPassword, salt, iterations);
-        byte[] plain = new byte[cipher.Length];
+    /// <summary>Decrypts with the given key; on success the vault is unlocked and keeps the key.</summary>
+    bool TryOpen(VaultFile file, byte[] key)
+    {
+        byte[] plain = new byte[file.Cipher.Length];
         try
         {
             using var aes = new AesGcm(key, 16);
-            aes.Decrypt(nonce, cipher, tag, plain, header);
+            aes.Decrypt(file.Nonce, file.Cipher, file.Tag, plain, file.Header);
         }
         catch (AuthenticationTagMismatchException)
         {
-            CryptographicOperations.ZeroMemory(key);
             return false;
         }
 
@@ -138,10 +151,141 @@ public sealed class Vault
         }
 
         _key = key;
-        _salt = salt;
-        _iterations = iterations;
+        _salt = file.Salt;
+        _iterations = file.Iterations;
         return true;
     }
+
+    // =====================================================================
+    // Windows Hello
+    //
+    //   vault.hello = DPAPI(CurrentUser)( "TVHL1" | vaultSalt[16] | challenge[32] | nonce[12] | tag[16] | AES-GCM(vault key) )
+    //   wrapping key = HKDF-SHA256( Windows Hello signature of challenge )
+    //
+    // The signature can only be produced by the Hello key in this PC's TPM, after a fingerprint / face / PIN check,
+    // so copying vault.dat + vault.hello to another machine (or reading them as an admin) doesn't open them.
+    // vaultSalt ties the file to the current master password; it goes stale when the master password changes.
+    // =====================================================================
+
+    static readonly byte[] HelloMagic = "TVHL1"u8.ToArray();
+    static readonly byte[] HelloEntropy = "TrayVault.v1.hello"u8.ToArray();
+    const int HelloHeaderLength = 5 + 16 + 32;
+
+    /// <summary>Signs a challenge with the Hello key. create = make a new key first. Replaceable for tests.</summary>
+    internal Func<byte[], bool, Task<byte[]>> HelloSigner { get; set; } =
+        (challenge, create) => create ? WindowsHello.CreateAndSignAsync(challenge) : WindowsHello.SignAsync(challenge);
+
+    /// <summary>Deletes the Hello key. Replaceable for tests (so they never touch the real key).</summary>
+    internal Action HelloDeleter { get; set; } = WindowsHello.Delete;
+
+    public string HelloPath => Path.ChangeExtension(FilePath, ".hello");
+    public bool HelloEnabled => File.Exists(HelloPath);
+
+    /// <summary>Creates a Hello key (Windows asks for your fingerprint, face or PIN) and stores the vault key wrapped by it.</summary>
+    public async Task EnableHelloAsync()
+    {
+        EnsureUnlocked();
+        byte[] key = (byte[])_key!.Clone();    // the vault may lock while Windows Hello waits
+        byte[] salt = (byte[])_salt!.Clone();
+        try
+        {
+            byte[] challenge = RandomNumberGenerator.GetBytes(32);
+            byte[] signature = await HelloSigner(challenge, true);
+            byte[] header = [.. HelloMagic, .. salt, .. challenge];
+            byte[] wrap = HelloKey(signature, challenge);
+            byte[] nonce = RandomNumberGenerator.GetBytes(12), tag = new byte[16], cipher = new byte[key.Length];
+            try
+            {
+                using var aes = new AesGcm(wrap, 16);
+                aes.Encrypt(nonce, key, cipher, tag, header);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(wrap);
+                CryptographicOperations.ZeroMemory(signature);
+            }
+            byte[] outer = ProtectedData.Protect([.. header, .. nonce, .. tag, .. cipher], HelloEntropy, DataProtectionScope.CurrentUser);
+            string tmp = HelloPath + ".tmp";
+            File.WriteAllBytes(tmp, outer);
+            File.Move(tmp, HelloPath, overwrite: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
+    /// <summary>
+    /// Unlocks with Windows Hello. Throws HelloException; HelloProblem.Reset means Hello unlock can't work any more
+    /// (Hello was reset or the master password changed) and has been turned off.
+    /// </summary>
+    public async Task UnlockWithHelloAsync()
+    {
+        byte[] blob;
+        try
+        {
+            blob = ProtectedData.Unprotect(File.ReadAllBytes(HelloPath), HelloEntropy, DataProtectionScope.CurrentUser);
+        }
+        catch (Exception ex) when (ex is CryptographicException or IOException)
+        {
+            DisableHello();
+            throw new HelloException(HelloProblem.Reset, "The Windows Hello unlock file couldn't be read.");
+        }
+        if (blob.Length != HelloHeaderLength + 12 + 16 + 32 || !blob.AsSpan(0, HelloMagic.Length).SequenceEqual(HelloMagic))
+        {
+            DisableHello();
+            throw new HelloException(HelloProblem.Reset, "The Windows Hello unlock file is damaged.");
+        }
+
+        var file = ReadFile();
+        byte[] salt = blob[5..21], challenge = blob[21..HelloHeaderLength];
+        if (!salt.AsSpan().SequenceEqual(file.Salt))
+        {
+            DisableHello();
+            throw new HelloException(HelloProblem.Reset, "Your master password changed since Windows Hello was turned on.");
+        }
+
+        byte[] signature;
+        try { signature = await HelloSigner(challenge, false); }
+        catch (HelloException ex) when (ex.Problem == HelloProblem.Reset) { DisableHello(); throw; }
+
+        byte[] wrap = HelloKey(signature, challenge);
+        byte[] key = new byte[32];
+        int p = HelloHeaderLength;
+        try
+        {
+            using var aes = new AesGcm(wrap, 16);
+            aes.Decrypt(blob.AsSpan(p, 12), blob.AsSpan(p + 28), blob.AsSpan(p + 12, 16), key, blob.AsSpan(0, HelloHeaderLength));
+        }
+        catch (AuthenticationTagMismatchException)
+        {
+            DisableHello();
+            throw new HelloException(HelloProblem.Reset, "TrayVault's Windows Hello key changed.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(wrap);
+            CryptographicOperations.ZeroMemory(signature);
+            CryptographicOperations.ZeroMemory(blob);
+        }
+
+        if (!TryOpen(file, key))
+        {
+            CryptographicOperations.ZeroMemory(key);
+            DisableHello();
+            throw new HelloException(HelloProblem.Reset, "The Windows Hello unlock data no longer matches your vault.");
+        }
+    }
+
+    /// <summary>Turns Windows Hello unlock off: deletes the wrapped key and TrayVault's Hello key.</summary>
+    public void DisableHello()
+    {
+        try { if (File.Exists(HelloPath)) File.Delete(HelloPath); } catch (IOException) { }
+        HelloDeleter();
+    }
+
+    static byte[] HelloKey(byte[] signature, byte[] challenge) =>
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, signature, 32, challenge, "TrayVault.hello.v1"u8.ToArray());
 
     /// <summary>Checks a master password against the file without touching the current state.</summary>
     public bool VerifyMaster(string masterPassword)

@@ -15,7 +15,7 @@ static class SelfTest
         try
         {
             string path = Path.Combine(dir, "vault.dat");
-            foreach (var f in new[] { path, path + ".bak", path + ".tmp" }) if (File.Exists(f)) File.Delete(f);
+            foreach (var f in new[] { path, path + ".bak", path + ".tmp", Path.Combine(dir, "vault.hello") }) if (File.Exists(f)) File.Delete(f);
 
             const string master = "correct horse battery staple";
             const string secret = "S3cret-Pa55-xyzzy";
@@ -47,6 +47,42 @@ static class SelfTest
             Check("new master accepted after change", v3.TryUnlock("a brand new master passphrase"));
             Check("VerifyMaster", v3.VerifyMaster("a brand new master passphrase") && !v3.VerifyMaster(master));
 
+            // Windows Hello wrapping, with a stand-in signer (the real one needs a fingerprint/face and the TPM)
+            Func<byte[], bool, Task<byte[]>> Signer(string secretKey) =>
+                (challenge, _) => Task.FromResult(System.Security.Cryptography.HMACSHA256.HashData(Encoding.UTF8.GetBytes(secretKey), challenge));
+            Vault Probe(string signerKey) => new(path) { HelloSigner = Signer(signerKey), HelloDeleter = () => { } };
+            v3.HelloSigner = Signer("tpm-key-1");
+            v3.HelloDeleter = () => { };
+            v3.EnableHelloAsync().GetAwaiter().GetResult();
+            Check("hello: enable writes file", v3.HelloEnabled && File.Exists(Path.Combine(dir, "vault.hello")));
+            var h1 = Probe("tpm-key-1");
+            h1.UnlockWithHelloAsync().GetAwaiter().GetResult();
+            Check("hello: unlock opens vault", h1.IsUnlocked && h1.Entries.Count == 1 && h1.Entries[0].Password == secret);
+            h1.Save();   // saving keeps the same key, so Hello keeps working
+            var h1b = Probe("tpm-key-1");
+            h1b.UnlockWithHelloAsync().GetAwaiter().GetResult();
+            Check("hello: still works after save", h1b.IsUnlocked);
+            bool rejected = false;
+            try { Probe("some-other-key").UnlockWithHelloAsync().GetAwaiter().GetResult(); }
+            catch (HelloException ex) { rejected = ex.Problem == HelloProblem.Reset; }
+            Check("hello: other key rejected and turned off", rejected && !v3.HelloEnabled);
+            v3.EnableHelloAsync().GetAwaiter().GetResult();
+            v3.ChangeMaster("another new master passphrase");
+            rejected = false;
+            try { Probe("tpm-key-1").UnlockWithHelloAsync().GetAwaiter().GetResult(); }
+            catch (HelloException ex) { rejected = ex.Problem == HelloProblem.Reset; }
+            Check("hello: stale after master change", rejected && !v3.HelloEnabled);
+            v3.EnableHelloAsync().GetAwaiter().GetResult();
+            var h2 = Probe("tpm-key-1");
+            h2.UnlockWithHelloAsync().GetAwaiter().GetResult();
+            Check("hello: re-enabled after master change", h2.IsUnlocked);
+            byte[] helloRaw = File.ReadAllBytes(v3.HelloPath);
+            Check("hello: file is DPAPI-wrapped", !Contains(helloRaw, "TVHL1"u8.ToArray()));
+            v3.DisableHello();
+            Check("hello: disable removes file", !v3.HelloEnabled);
+            h1.Lock(); h1b.Lock(); h2.Lock();
+            Check("VerifyMaster after change", v3.VerifyMaster("another new master passphrase"));
+
             v3.Lock();
             Check("lock clears entries", !v3.IsUnlocked && v3.Entries.Count == 0);
 
@@ -55,7 +91,7 @@ static class SelfTest
             raw[raw.Length / 2] ^= 0xFF;
             File.WriteAllBytes(path + ".tampered", raw);
             bool tamperDetected;
-            try { tamperDetected = !new Vault(path + ".tampered").TryUnlock("a brand new master passphrase"); }
+            try { tamperDetected = !new Vault(path + ".tampered").TryUnlock("another new master passphrase"); }
             catch (InvalidDataException) { tamperDetected = true; }
             Check("tampered file rejected", tamperDetected);
             File.Delete(path + ".tampered");
@@ -98,8 +134,8 @@ static class SelfTest
     {
         Directory.CreateDirectory(dir);
         string path = Path.Combine(dir, "screens-vault.dat");
-        foreach (var f in new[] { path, path + ".bak" }) if (File.Exists(f)) File.Delete(f);
-        var v = new Vault(path);
+        foreach (var f in new[] { path, path + ".bak", Path.ChangeExtension(path, ".hello") }) if (File.Exists(f)) File.Delete(f);
+        var v = new Vault(path) { HelloDeleter = () => { } };
         v.Create("sample master passphrase");
         v.Entries.AddRange([
             new Entry { Name = "Office PC", Category = "Remote Desktop", Username = @"CORP\owner", Favorite = true, Notes = "Connect via VPN first. Host: office-pc-12" },
@@ -135,8 +171,12 @@ static class SelfTest
             string suffix = dark ? "dark" : "light";
             Snap(new FlyoutForm(v, 20) { NoAnimation = true, NoAutoClose = true }, $"flyout-{suffix}.png", keepPosition: true);
             Snap(new FlyoutForm(new Vault(path), 20) { NoAnimation = true, NoAutoClose = true }, $"locked-{suffix}.png", keepPosition: true);
+            v.HelloSigner = (c, _) => Task.FromResult(c);
+            v.EnableHelloAsync().GetAwaiter().GetResult();
+            Snap(new FlyoutForm(new Vault(path) { HelloDeleter = () => { } }, 20) { NoAnimation = true, NoAutoClose = true }, $"locked-hello-{suffix}.png");
+            v.DisableHello();
             Snap(new FlyoutForm(new Vault(Path.Combine(dir, "does-not-exist.dat")), 20) { NoAnimation = true, NoAutoClose = true }, $"setup-{suffix}.png");
-            foreach (var page in new[] { "edit", "add", "reveal-ask", "reveal-shown", "settings", "change", "import", "rename", "toast" })
+            foreach (var page in new[] { "edit", "add", "reveal-ask", "reveal-shown", "settings", "change", "import", "rename", "hello", "toast" })
             {
                 var f = new FlyoutForm(v, 20) { NoAnimation = true, NoAutoClose = true };
                 f.Shown += (_, _) => f.ShowPageForScreens(page, v.Entries[0]);
