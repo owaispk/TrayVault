@@ -2,6 +2,8 @@ namespace TrayVault;
 
 static class Program
 {
+    const string ShowSignalName = @"Local\TrayVault_ShowPanel";
+
     [STAThread]
     static void Main(string[] args)
     {
@@ -20,10 +22,11 @@ static class Program
         using var mutex = new Mutex(true, @"Local\TrayVault_SingleInstance", out bool firstInstance);
         if (!firstInstance)
         {
-            MessageBox.Show("TrayVault is already running. Look for the shield icon in the system tray, or press Ctrl+Alt+P.",
-                "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            // Already running: ask the running copy to open its panel (no message box).
+            try { using var signal = EventWaitHandle.OpenExisting(ShowSignalName); signal.Set(); } catch { }
             return;
         }
+        using var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignalName);
 
         string? vaultPath = null;
         for (int i = 0; i < args.Length - 1; i++)
@@ -32,6 +35,6 @@ static class Program
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TrayVault", "vault.dat");
 
         ApplicationConfiguration.Initialize();
-        Application.Run(new TrayContext(vaultPath));
+        Application.Run(new TrayContext(vaultPath, show));
     }
 }

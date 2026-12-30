@@ -75,6 +75,10 @@ sealed class PillButton : FlatControl
     readonly bool _primary;
     readonly string? _glyph;
     bool _hover, _down;
+    bool _danger;
+
+    /// <summary>Red "are you sure" style (used for the second click of Delete).</summary>
+    public bool Danger { get => _danger; set { _danger = value; Invalidate(); } }
 
     public PillButton(string text, bool primary, string? glyph = null)
     {
@@ -97,7 +101,12 @@ sealed class PillButton : FlatControl
         Smooth(g);
         var r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
         Color fill, fore;
-        if (_primary)
+        if (_danger)
+        {
+            fill = _hover ? Theme.Blend(Theme.Danger, Theme.Text, 0.12f) : Theme.Danger;
+            fore = Theme.Dark ? Color.Black : Color.White;
+        }
+        else if (_primary)
         {
             fill = !Enabled ? Theme.Alpha(Theme.Accent, 120) : _down ? Theme.Blend(Theme.Accent, Theme.Window, 0.2f) : _hover ? Theme.AccentHover : Theme.Accent;
             fore = Theme.OnAccent;
@@ -108,9 +117,9 @@ sealed class PillButton : FlatControl
             fore = Enabled ? Theme.Text : Theme.SubText;
         }
         Theme.FillRound(g, fill, r, S(5));
-        if (!_primary) Theme.StrokeRound(g, Theme.Stroke, r, S(5));
+        if (!_primary && !_danger) Theme.StrokeRound(g, Theme.Stroke, r, S(5));
 
-        var font = _primary ? Theme.Semibold(10) : Theme.Ui(10);
+        var font = _primary || _danger ? Theme.Semibold(10) : Theme.Ui(10);
         int textW = TextRenderer.MeasureText(g, Text, font, Size.Empty, CenterText).Width;
         int glyphW = _glyph == null ? 0 : S(16) + S(8);
         int x = (Width - textW - glyphW) / 2;
@@ -170,135 +179,6 @@ sealed class InputBox : FlatControl
             g.Clip = clip;
         }
         Theme.Glyph(g, _glyph, 10.5f, new Rectangle(S(4), 0, S(34), Height), Theme.SubText);
-    }
-}
-
-/// <summary>Horizontal row of category "chips" (All, Remote Desktop, Email, ...).</summary>
-sealed class ChipBar : FlatControl
-{
-    const string AllLabel = "All";
-    readonly List<string> _items = [AllLabel];
-    readonly List<Rectangle> _rects = new();
-    int _selected, _hover = -1, _offset, _total;
-
-    public event Action? SelectionChanged;
-
-    /// <summary>Selected category, or null for "All".</summary>
-    public string? SelectedCategory => _selected > 0 ? _items[_selected] : null;
-
-    public ChipBar() => BackColor = Color.Transparent;
-
-    public void SetItems(IEnumerable<string> categories, string? keep)
-    {
-        _items.Clear();
-        _items.Add(AllLabel);
-        _items.AddRange(categories);
-        int i = keep == null ? 0 : _items.FindIndex(x => string.Equals(x, keep, StringComparison.CurrentCultureIgnoreCase));
-        _selected = Math.Max(0, i);
-        Relayout();
-        EnsureVisible(_selected);
-        Invalidate();
-    }
-
-    public void Step(int delta)
-    {
-        int n = _items.Count;
-        Select((_selected + delta + n) % n);
-    }
-
-    void Select(int i)
-    {
-        if (i == _selected) return;
-        _selected = i;
-        EnsureVisible(i);
-        Invalidate();
-        SelectionChanged?.Invoke();
-    }
-
-    void Relayout()
-    {
-        _rects.Clear();
-        int x = 0, h = Height - S(2);
-        foreach (var item in _items)
-        {
-            int w = TextRenderer.MeasureText(item, Theme.Ui(9.5f), Size.Empty, CenterText).Width + S(26);
-            _rects.Add(new Rectangle(x, S(1), w, h));
-            x += w + S(6);
-        }
-        _total = Math.Max(0, x - S(6));
-        _offset = Math.Clamp(_offset, 0, Math.Max(0, _total - Width));
-    }
-
-    void EnsureVisible(int i)
-    {
-        if (i < 0 || i >= _rects.Count) return;
-        var r = _rects[i];
-        if (r.Left < _offset) _offset = r.Left;
-        else if (r.Right > _offset + Width) _offset = r.Right - Width;
-        _offset = Math.Clamp(_offset, 0, Math.Max(0, _total - Width));
-    }
-
-    protected override void OnResize(EventArgs e) { base.OnResize(e); Relayout(); }
-
-    int HitTest(Point p)
-    {
-        for (int i = 0; i < _rects.Count; i++)
-        {
-            var r = _rects[i];
-            r.Offset(-_offset, 0);
-            if (r.Contains(p)) return i;
-        }
-        return -1;
-    }
-
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        int h = HitTest(e.Location);
-        if (h != _hover) { _hover = h; Invalidate(); }
-        base.OnMouseMove(e);
-    }
-
-    protected override void OnMouseLeave(EventArgs e) { _hover = -1; Invalidate(); base.OnMouseLeave(e); }
-
-    protected override void OnMouseClick(MouseEventArgs e)
-    {
-        int h = HitTest(e.Location);
-        if (h >= 0) Select(h);
-        base.OnMouseClick(e);
-    }
-
-    protected override void OnMouseWheel(MouseEventArgs e)
-    {
-        _offset = Math.Clamp(_offset - e.Delta / 2, 0, Math.Max(0, _total - Width));
-        Invalidate();
-        base.OnMouseWheel(e);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.Clear(Theme.Window);
-        Smooth(g);
-        for (int i = 0; i < _items.Count; i++)
-        {
-            var r = _rects[i];
-            r.Offset(-_offset, 0);
-            if (r.Right < 0 || r.Left > Width) continue;
-            var rf = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1, r.Height - 1);
-            bool sel = i == _selected;
-            Theme.FillRound(g, sel ? Theme.Accent : i == _hover ? Theme.Hover : Theme.Card, rf, rf.Height / 2);
-            if (!sel) Theme.StrokeRound(g, Theme.Stroke, rf, rf.Height / 2);
-            TextRenderer.DrawText(g, _items[i], sel ? Theme.Semibold(9.5f) : Theme.Ui(9.5f), r, sel ? Theme.OnAccent : Theme.Text, CenterText);
-        }
-
-        // fade edges when the row is scrollable
-        int fade = S(28);
-        if (_offset > 0)
-            using (var b = new LinearGradientBrush(new Rectangle(0, 0, fade, Height), Theme.Window, Color.FromArgb(0, Theme.Window), 0f))
-                g.FillRectangle(b, 0, 0, fade, Height);
-        if (_offset < _total - Width)
-            using (var b = new LinearGradientBrush(new Rectangle(Width - fade, 0, fade, Height), Color.FromArgb(0, Theme.Window), Theme.Window, 0f))
-                g.FillRectangle(b, Width - fade, 0, fade, Height);
     }
 }
 
@@ -467,8 +347,7 @@ sealed class EntryList : FlatControl
 
     public string EmptyTitle = "No passwords yet";
     public string EmptyHint = "";
-    public bool ManageMode;   // row buttons become Edit / Delete instead of copy username / password
-    public event Action<Entry, int>? EntryActivated; // part: 0 = row, 1 = left button, 2 = right button, 3 = star
+    public event Action<Entry, int>? EntryActivated; // part: 0 = row, 1 = copy username, 2 = copy password, 3 = star, 4 = edit, 5 = show
     public event Action<Entry, Point>? EntryMenu;     // right-click on a row (point is in client coordinates)
 
     int HeaderH => S(34);
@@ -602,7 +481,9 @@ sealed class EntryList : FlatControl
     Rectangle ItemRect(int i) => new(S(8), _tops[i] - (int)_scroll + S(2), Width - S(18), ItemH - S(4));
     Rectangle UserButton(Rectangle r) => new(r.Right - S(82), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
     Rectangle PassButton(Rectangle r) => new(r.Right - S(44), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
-    Rectangle StarButton(Rectangle r) => new(r.Right - S(120), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
+    Rectangle EditButton(Rectangle r) => new(r.Right - S(120), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
+    Rectangle ShowButton(Rectangle r) => new(r.Right - S(158), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
+    Rectangle StarButton(Rectangle r) => new(r.Right - S(196), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -685,9 +566,11 @@ sealed class EntryList : FlatControl
 
             if (_copied != entry && (sel || hov))
             {
-                if (ManageMode || !string.IsNullOrEmpty(entry.Username))
-                    PaintAction(g, UserButton(r), ManageMode ? "\uE70F" : Theme.GPerson, hov && _hoverPart == 1, sel);
-                PaintAction(g, PassButton(r), ManageMode ? "\uE74D" : Theme.GKey, hov && _hoverPart == 2, sel);
+                PaintAction(g, ShowButton(r), "\uE890", hov && _hoverPart == 5, sel);
+                PaintAction(g, EditButton(r), "\uE70F", hov && _hoverPart == 4, sel);
+                if (!string.IsNullOrEmpty(entry.Username))
+                    PaintAction(g, UserButton(r), Theme.GPerson, hov && _hoverPart == 1, sel);
+                PaintAction(g, PassButton(r), Theme.GKey, hov && _hoverPart == 2, sel);
             }
         }
 
@@ -731,9 +614,11 @@ sealed class EntryList : FlatControl
             if (_rows[i] is not ItemRow item) return (-1, 0);
             var r = ItemRect(i);
             if (!r.Contains(p)) return (-1, 0);
-            int part = (ManageMode || !string.IsNullOrEmpty(item.Entry.Username)) && UserButton(r).Contains(p) ? 1
+            int part = !string.IsNullOrEmpty(item.Entry.Username) && UserButton(r).Contains(p) ? 1
                      : PassButton(r).Contains(p) ? 2
-                     : StarButton(r).Contains(p) ? 3 : 0;
+                     : StarButton(r).Contains(p) ? 3
+                     : EditButton(r).Contains(p) ? 4
+                     : ShowButton(r).Contains(p) ? 5 : 0;
             return (i, part);
         }
         return (-1, 0);
@@ -747,7 +632,7 @@ sealed class EntryList : FlatControl
         if (row != _hover || part != _hoverPart) { _hover = row; _hoverPart = part; Invalidate(); }
         string? tip = row < 0 || part == 0 ? null
             : part == 3 ? (_rows[row] is ItemRow { Entry.Favorite: true } ? "Remove from favorites" : "Add to favorites") + " (Ctrl+D)"
-            : ManageMode ? (part == 1 ? "Edit" : "Delete") : (part == 1 ? "Copy username" : "Copy password");
+            : part switch { 1 => "Copy username (Shift+Enter)", 2 => "Copy password (Enter)", 4 => "Edit (Ctrl+E)", _ => "Show password" };
         if (tip != _tipText) { _tipText = tip; _tips.SetToolTip(this, tip); }
         base.OnMouseMove(e);
     }

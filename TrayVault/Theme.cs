@@ -68,6 +68,13 @@ static class Theme
 
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
     [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string? app, string? idList);
+
+    /// <summary>Dark scrollbars for a native control in dark mode.</summary>
+    public static void DarkScrollbars(Control c)
+    {
+        void Apply() { if (Dark) SetWindowTheme(c.Handle, "DarkMode_Explorer", null); }
+        if (c.IsHandleCreated) Apply(); else c.HandleCreated += (_, _) => Apply();
+    }
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr w, IntPtr l);
 
     /// <summary>Dark title bar, Windows 11 rounded corners and (optionally) a themed 1px border.</summary>

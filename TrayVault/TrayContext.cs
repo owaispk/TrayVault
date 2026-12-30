@@ -2,7 +2,11 @@ using Microsoft.Win32;
 
 namespace TrayVault;
 
-sealed class TrayContext : ApplicationContext
+/// <summary>
+/// Tray icon + hotkey. Clicking the icon (left or right) or pressing Ctrl+Alt+P opens the one panel;
+/// everything else happens inside it. No menus, message boxes or balloon notifications.
+/// </summary>
+sealed class TrayContext : ApplicationContext, IMessageFilter
 {
     const int ClipboardClearSeconds = 20;
     static readonly TimeSpan IdleLockAfter = TimeSpan.FromMinutes(5);
@@ -11,161 +15,94 @@ sealed class TrayContext : ApplicationContext
     readonly NotifyIcon _tray;
     readonly HotkeyWindow _hotkey;
     readonly System.Windows.Forms.Timer _idleTimer;
-    readonly ToolStripMenuItem _lockItem, _startupItem;
     DateTime _lastActivity = DateTime.UtcNow;
-    bool _busy;
+    DateTime _panelClosedAt = DateTime.MinValue;
+    FlyoutForm? _panel;
+    string? _pendingMessage;
+    bool _hotkeyOk;
 
-    public TrayContext(string vaultPath)
+    public TrayContext(string vaultPath, EventWaitHandle? showSignal = null)
     {
         _vault = new Vault(vaultPath);
 
-        var menu = new ContextMenuStrip();
-        var openItem = menu.Items.Add("Open TrayVault      Ctrl+Alt+P", null, (_, _) => Guarded(ShowPicker));
-        menu.Items.Add("Add password…", null, (_, _) => Guarded(AddEntry));
-        menu.Items.Add("Manage passwords…", null, (_, _) => Guarded(Manage));
-        menu.Items.Add("Import from CSV file…", null, (_, _) => Guarded(Import));
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Change master password…", null, (_, _) => Guarded(ChangeMaster));
-        _lockItem = new ToolStripMenuItem("Lock now", null, (_, _) => Lock());
-        menu.Items.Add(_lockItem);
-        _startupItem = new ToolStripMenuItem("Start with Windows", null, (_, _) => ToggleStartup());
-        menu.Items.Add(_startupItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit TrayVault", null, (_, _) => ExitApp());
-        menu.Opening += (_, _) =>
+        // Starting TrayVault again (e.g. from the Start menu) opens the panel of the running copy.
+        if (showSignal != null)
         {
-            _lockItem.Enabled = _vault.IsUnlocked;
-            _startupItem.Checked = Startup.IsEnabled();
-        };
-        _startupItem.Checked = Startup.IsEnabled();
-        Theme.StyleMenu(menu);
-        menu.ShowCheckMargin = true;
-        openItem.Font = Theme.Semibold(10);
+            var ui = new WindowsFormsSynchronizationContext();
+            ThreadPool.RegisterWaitForSingleObject(showSignal, (_, _) => ui.Post(_ => { if (_panel == null) TogglePanel(); }, null),
+                null, Timeout.Infinite, executeOnlyOnce: false);
+        }
 
-        _tray = new NotifyIcon { Icon = Theme.AppIcon(SystemInformation.SmallIconSize.Width), ContextMenuStrip = menu, Visible = true };
-        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Guarded(ShowPicker); };
-        UpdateTrayText();
+        _tray = new NotifyIcon { Icon = Theme.AppIcon(SystemInformation.SmallIconSize.Width), Visible = true };
+        _tray.MouseClick += (_, e) => { if (e.Button is MouseButtons.Left or MouseButtons.Right) TogglePanel(); };
 
         _hotkey = new HotkeyWindow();
-        _hotkey.Pressed += () => Guarded(ShowPicker);
-        if (!_hotkey.Register(HotkeyWindow.MOD_CONTROL | HotkeyWindow.MOD_ALT, Keys.P))
-            Notify("Ctrl+Alt+P is used by another app. Click the shield icon in the tray instead.", ToolTipIcon.Warning);
+        _hotkey.Pressed += TogglePanel;
+        _hotkeyOk = _hotkey.Register(HotkeyWindow.MOD_CONTROL | HotkeyWindow.MOD_ALT, Keys.P);
+        if (!_hotkeyOk)
+            _pendingMessage = "Ctrl+Alt+P is used by another app, so open TrayVault from its tray icon.";
+        UpdateTrayText();
 
         _idleTimer = new System.Windows.Forms.Timer { Interval = 15_000 };
         _idleTimer.Tick += (_, _) =>
         {
-            if (_vault.IsUnlocked && !_busy && DateTime.UtcNow - _lastActivity > IdleLockAfter) Lock();
+            if (_vault.IsUnlocked && DateTime.UtcNow - _lastActivity > IdleLockAfter) Lock();
         };
         _idleTimer.Start();
+        Application.AddMessageFilter(this);
 
         SystemEvents.SessionSwitch += OnSessionSwitch;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
-
-        if (!_vault.Exists)
-            Notify("Welcome! Click the shield icon (or press Ctrl+Alt+P) to create your master password.", ToolTipIcon.Info);
     }
 
-    // ---------- actions ----------
-
-    DateTime _flyoutClosedAt = DateTime.MinValue;
-
-    void ShowPicker()
+    /// <summary>Any keyboard or mouse input in the panel counts as activity for the idle lock.</summary>
+    public bool PreFilterMessage(ref Message m)
     {
-        // A click on the tray icon while the flyout is open first closes it (focus loss); don't reopen it.
-        if ((DateTime.UtcNow - _flyoutClosedAt).TotalMilliseconds < 350) return;
+        if (m.Msg is 0x0100 or 0x0201 or 0x0204 or 0x020A) _lastActivity = DateTime.UtcNow; // keydown, l/r button down, wheel
+        return false;
+    }
 
-        if (!_vault.Exists && !EnsureUnlocked()) return;   // first run: create the master password
+    void TogglePanel()
+    {
+        if (_panel != null) { _panel.Dismiss(); return; }
+        // A click on the tray icon while the panel is open first closes it (focus loss); don't reopen it.
+        if ((DateTime.UtcNow - _panelClosedAt).TotalMilliseconds < 350) return;
 
-        FlyoutForm.Outcome outcome;
-        Entry? target;
-        using (var flyout = new FlyoutForm(_vault, ClipboardClearSeconds))
+        _lastActivity = DateTime.UtcNow;
+        bool exit = false;
+        try
         {
-            flyout.Unlocked += UpdateTrayText;
-            Dialogs.Run(flyout);
-            outcome = flyout.Result;
-            target = flyout.ResultEntry;
+            using var panel = new FlyoutForm(_vault, ClipboardClearSeconds);
+            _panel = panel;
+            panel.VaultStateChanged += UpdateTrayText;
+            if (_pendingMessage != null)
+            {
+                string msg = _pendingMessage;
+                _pendingMessage = null;
+                panel.Shown += (_, _) => panel.ShowMessage(msg, Toast.Kind.Error);
+            }
+            panel.ShowDialog();
+            exit = panel.ExitRequested;
         }
-        _flyoutClosedAt = DateTime.UtcNow;
-        UpdateTrayText();
-
-        switch (outcome)
+        catch (Exception ex)
         {
-            case FlyoutForm.Outcome.Add: AddEntry(); break;
-            case FlyoutForm.Outcome.Manage: Manage(); break;
-            case FlyoutForm.Outcome.Import: Import(); break;
-            case FlyoutForm.Outcome.ChangeMaster: ChangeMaster(); break;
-            case FlyoutForm.Outcome.Lock: Lock(); Notify("TrayVault is locked.", ToolTipIcon.Info); break;
-            case FlyoutForm.Outcome.Exit: ExitApp(); break;
-            case FlyoutForm.Outcome.Reveal when target != null && _vault.IsUnlocked: Dialogs.RevealPassword(_vault, target); break;
-            case FlyoutForm.Outcome.Edit when target != null && _vault.IsUnlocked:
-                if (Dialogs.EditEntry(target, _vault.Entries, out _)) _vault.Save();
-                break;
+            _pendingMessage = "Something went wrong: " + ex.Message;
         }
-    }
-
-    void AddEntry()
-    {
-        if (!EnsureUnlocked()) return;
-        if (!Dialogs.EditEntry(null, _vault.Entries, out var entry)) return;
-        _vault.Entries.Add(entry);
-        _vault.Save();
-        Notify($"\"{entry.Name}\" saved.", ToolTipIcon.Info);
-    }
-
-    void Manage()
-    {
-        if (!EnsureUnlocked()) return;
-        using var form = new ManageForm(_vault);
-        Dialogs.Run(form);
-    }
-
-    void Import()
-    {
-        if (!EnsureUnlocked()) return;
-        using var ofd = new OpenFileDialog
+        finally
         {
-            Title = "Import passwords (name,username,password[,category] per line, or a browser CSV export)",
-            Filter = "CSV / text files|*.csv;*.txt|All files|*.*",
-        };
-        if (ofd.ShowDialog() != DialogResult.OK) return;
-
-        var (entries, skipped) = Importer.Parse(File.ReadLines(ofd.FileName));
-        _vault.Entries.AddRange(entries);
-        _vault.Save();
-        MessageBox.Show(
-            $"Imported {entries.Count} password(s)" + (skipped > 0 ? $", skipped {skipped} incomplete line(s)." : ".") +
-            "\n\nImportant: the file you imported from still contains your passwords in plain text. " +
-            "Delete it now (Shift+Delete, or empty the Recycle Bin afterwards).",
-            "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
-    void ChangeMaster()
-    {
-        if (!EnsureUnlocked()) return;
-        var current = Dialogs.AskPassword("Change master password", "Enter your CURRENT master password:");
-        if (current == null) return;
-        if (!WithWaitCursor(() => _vault.VerifyMaster(current)))
-        {
-            MessageBox.Show("That is not the current master password.", "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
+            _panel = null;
+            _panelClosedAt = DateTime.UtcNow;
+            _lastActivity = DateTime.UtcNow;
+            UpdateTrayText();
         }
-        var next = Dialogs.NewMasterPassword("Change master password", "Choose your NEW master password:");
-        if (next == null) return;
-        WithWaitCursor(() => { _vault.ChangeMaster(next); return true; });
-        Notify("Master password changed.", ToolTipIcon.Info);
-    }
-
-    void ToggleStartup()
-    {
-        try { Startup.Set(!Startup.IsEnabled()); }
-        catch (Exception ex) { ShowError(ex); }
+        if (exit) ExitApp();
     }
 
     void Lock()
     {
-        Dialogs.Current?.Close();
         _vault.Lock();
+        _panel?.ShowLocked();
         UpdateTrayText();
     }
 
@@ -174,6 +111,7 @@ sealed class TrayContext : ApplicationContext
         SecureClipboard.ClearNow();
         _vault.Lock();
         _idleTimer.Stop();
+        Application.RemoveMessageFilter(this);
         SystemEvents.SessionSwitch -= OnSessionSwitch;
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
@@ -183,70 +121,11 @@ sealed class TrayContext : ApplicationContext
         ExitThread();
     }
 
-    // ---------- helpers ----------
-
-    bool EnsureUnlocked()
+    void UpdateTrayText()
     {
-        if (_vault.IsUnlocked) return true;
-
-        if (!_vault.Exists)
-        {
-            var pw = Dialogs.NewMasterPassword("Welcome to TrayVault",
-                "Create a master password. You'll type it to unlock your passwords. " +
-                "Your passwords are stored only on this PC, encrypted with this master password.");
-            if (pw == null) return false;
-            WithWaitCursor(() => { _vault.Create(pw); return true; });
-        }
-        else
-        {
-            int failures = 0;
-            while (true)
-            {
-                var pw = Dialogs.AskPassword("Unlock TrayVault",
-                    failures == 0 ? "Enter your master password:" : "Wrong master password. Try again:");
-                if (pw == null) return false;
-                if (WithWaitCursor(() => _vault.TryUnlock(pw))) break;
-                failures++;
-                Thread.Sleep(Math.Min(failures, 5) * 1000); // slow down guessing
-            }
-        }
-        UpdateTrayText();
-        return true;
+        string state = !_vault.Exists ? "click to set up" : _vault.IsUnlocked ? "unlocked" : "locked";
+        _tray.Text = _hotkeyOk ? $"TrayVault ({state})  Ctrl+Alt+P" : $"TrayVault ({state})";
     }
-
-    void Guarded(Action action)
-    {
-        if (_busy)
-        {
-            if (Dialogs.Current is FlyoutForm flyout) flyout.Dismiss();   // hotkey toggles the flyout
-            else Dialogs.Current?.Activate();
-            return;
-        }
-        _busy = true;
-        try { action(); }
-        catch (Exception ex) { ShowError(ex); }
-        finally
-        {
-            _busy = false;
-            _lastActivity = DateTime.UtcNow;
-        }
-    }
-
-    static T WithWaitCursor<T>(Func<T> f)
-    {
-        var old = Cursor.Current;
-        Cursor.Current = Cursors.WaitCursor;
-        try { return f(); }
-        finally { Cursor.Current = old; }
-    }
-
-    void UpdateTrayText() =>
-        _tray.Text = _vault.IsUnlocked ? "TrayVault (unlocked)  Ctrl+Alt+P" : "TrayVault (locked)  Ctrl+Alt+P";
-
-    void Notify(string text, ToolTipIcon icon) => _tray.ShowBalloonTip(3000, "TrayVault", text, icon);
-
-    static void ShowError(Exception ex) =>
-        MessageBox.Show(ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
 
     void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
     {
@@ -266,7 +145,6 @@ sealed class TrayContext : ApplicationContext
         Theme.Load();
         if (wasDark == Theme.Dark && oldAccent == Theme.Accent) return;
         _tray.Icon = Theme.AppIcon(SystemInformation.SmallIconSize.Width);
-        if (_tray.ContextMenuStrip != null) _tray.ContextMenuStrip.BackColor = Theme.Window;
     }
 
     void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)

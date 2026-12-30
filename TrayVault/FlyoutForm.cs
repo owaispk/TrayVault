@@ -3,39 +3,45 @@ using System.Diagnostics;
 namespace TrayVault;
 
 /// <summary>
-/// Windows 11–style tray flyout: slides up from the taskbar, unlock screen when locked,
-/// searchable list of entries grouped by category when unlocked.
+/// The one and only TrayVault window: a Windows 11–style panel that slides up from the taskbar.
+/// Everything happens inside it — unlock / first-run setup, the password list, add / edit,
+/// show password, settings, change master password, import and rename category.
+/// It never opens other windows, message boxes or menus.
 /// </summary>
 sealed class FlyoutForm : Form
 {
-    public enum Outcome { None, Add, Manage, Import, ChangeMaster, Lock, Exit, Reveal, Edit }
-
-    public Outcome Result { get; private set; }
-    /// <summary>The entry for Outcome.Reveal / Outcome.Edit.</summary>
-    public Entry? ResultEntry { get; private set; }
+    public bool ExitRequested { get; private set; }
     public bool NoAnimation;   // for screenshots/tests
     public bool NoAutoClose;   // for screenshots/tests
-    public event Action? Unlocked;
+    /// <summary>Raised when the vault is unlocked, locked or created from inside the panel.</summary>
+    public event Action? VaultStateChanged;
+
+    const int RevealSeconds = 30;
 
     readonly Vault _vault;
     readonly int _clipboardSeconds;
     readonly ToolTip _tips = new() { InitialDelay = 400 };
+    readonly Toast _toast = new();
+    readonly List<Control> _views = new();
+    Control _current = null!;
 
-    // unlocked view
+    // list view
     readonly Panel _listView = new() { Dock = DockStyle.Fill };
     Canvas _header = null!;
     InputBox _search = null!;
     CategoryRail _rail = null!;
     EntryList _list = null!;
-    IconButton _moreButton = null!;
 
-    // locked view
+    // locked / first-run view
     readonly Canvas _lockedView = new() { Dock = DockStyle.Fill };
-    InputBox _password = null!;
+    InputBox _password = null!, _confirm = null!;
     PillButton _unlockButton = null!;
     string _lockError = "";
     int _failures;
-    bool _unlocking;
+    bool _working;   // a slow (PBKDF2) operation is running
+
+    // pages
+    Page _editPage = null!, _revealPage = null!, _settingsPage = null!, _changePage = null!, _importPage = null!, _renamePage = null!;
 
     // animation
     readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 8 };
@@ -44,6 +50,7 @@ sealed class FlyoutForm : Form
     bool _closing, _activatedOnce;
 
     int S(float v) => (int)Math.Round(v * DeviceDpi / 96f);
+    bool Setup => !_vault.Exists;
 
     public FlyoutForm(Vault vault, int clipboardSeconds)
     {
@@ -63,15 +70,26 @@ sealed class FlyoutForm : Form
         Text = "TrayVault";
         Icon = Theme.WindowIcon;
 
-        // Full height of the screen (minus the taskbar and a small margin), wide enough for the category rail.
+        // Full height of the screen (minus the taskbar and a small margin).
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Size = new Size(Math.Min(S(600), area.Width - S(24)), area.Height - S(24));
+        Size = new Size(Math.Min(S(640), area.Width - S(24)), area.Height - S(24));
 
         BuildListView();
         BuildLockedView();
-        Controls.Add(_listView);
-        Controls.Add(_lockedView);
-        ShowView(_vault.IsUnlocked);
+        BuildEditPage();
+        BuildRevealPage();
+        BuildSettingsPage();
+        BuildChangePage();
+        BuildImportPage();
+        BuildRenamePage();
+
+        Controls.Add(_toast);
+        foreach (var v in new Control[] { _listView, _lockedView, _editPage, _revealPage, _settingsPage, _changePage, _importPage, _renamePage })
+        {
+            _views.Add(v);
+            Controls.Add(v);
+        }
+        if (_vault.IsUnlocked) ShowList(); else ShowLocked();
 
         _animTimer.Tick += (_, _) => AnimateStep();
     }
@@ -95,67 +113,128 @@ sealed class FlyoutForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _animTimer.Dispose(); _tips.Dispose(); }
+        if (disposing) { _animTimer.Dispose(); _tips.Dispose(); _revealTimer.Dispose(); _deleteTimer.Dispose(); }
         base.Dispose(disposing);
     }
 
     // =====================================================================
-    // Unlocked view
+    // Navigation and messages
+    // =====================================================================
+
+    void Show(Control view, Control? focus = null)
+    {
+        _toast.Visible = false;
+        foreach (var v in _views) v.Visible = v == view;
+        _current = view;
+        if (focus != null && IsHandleCreated) BeginInvoke(() => { if (!IsDisposed) focus.Focus(); });
+    }
+
+    /// <summary>Shows a short message at the bottom of the panel (instead of a message box).</summary>
+    public void ShowMessage(string text, Toast.Kind kind = Toast.Kind.Info)
+    {
+        int bottom = _current is Page p ? p.FooterHeight : _current == _listView ? S(64) : S(48);
+        _toast.Show(this, text, kind, bottom);
+    }
+
+    void ShowList(Entry? keep = null)
+    {
+        ClearSecrets();
+        Show(_listView, _search.Box);
+        UpdateRail();
+        ApplyFilter(keep);
+        _header.Invalidate();
+    }
+
+    /// <summary>Switches to the lock screen (also used when TrayVault locks itself while open).</summary>
+    public void ShowLocked()
+    {
+        ClearSecrets();
+        _password.Box.Clear();
+        _confirm.Box.Clear();
+        _lockError = "";
+        _unlockButton.Text = Setup ? "Create vault" : "Unlock";
+        LayoutLocked();
+        Show(_lockedView, _password.Box);
+        _lockedView.Invalidate();
+    }
+
+    /// <summary>Wipes anything sensitive typed into or shown on a page.</summary>
+    void ClearSecrets()
+    {
+        _revealTimer.Stop();
+        _revealPass.Text = "";
+        _revealUser.Text = "";
+        _revealMaster.Box.Clear();
+        _editPass.Box.Clear();
+        _changeCurrent.Box.Clear();
+        _changeNew.Box.Clear();
+        _changeConfirm.Box.Clear();
+        _importArea.Box.Clear();
+        DisarmDelete();
+    }
+
+    bool TrySave()
+    {
+        try { _vault.Save(); return true; }
+        catch (Exception ex) { ShowMessage("Couldn't save your passwords: " + ex.Message, Toast.Kind.Error); return false; }
+    }
+
+    static Panel ButtonRow(int height, params PillButton[] buttons)
+    {
+        var row = new Panel { BackColor = Theme.Window, Height = height };
+        foreach (var b in buttons) row.Controls.Add(b);
+        row.Resize += (_, _) =>
+        {
+            int x = 0;
+            foreach (var b in buttons) { b.Location = new Point(x, (row.Height - b.Height) / 2); x += b.Width + 8; }
+        };
+        return row;
+    }
+
+    PillButton Button(string text, bool primary, int width, string? glyph = null) =>
+        new(text, primary, glyph) { Size = new Size(S(width), S(34)) };
+
+    // =====================================================================
+    // List view
     // =====================================================================
 
     void BuildListView()
     {
         _header = new Canvas { Dock = DockStyle.Top, Height = S(68) };
         _header.Painter = PaintHeader;
+        var settingsButton = new IconButton("\uE713", "Settings", _tips) { Size = new Size(S(36), S(36)) };
         var lockButton = new IconButton(Theme.GLock, "Lock now", _tips) { Size = new Size(S(36), S(36)) };
-        _moreButton = new IconButton(Theme.GMore, "More options", _tips) { Size = new Size(S(36), S(36)) };
-        lockButton.Click += (_, _) => Finish(Outcome.Lock);
-        _moreButton.Click += (_, _) => ShowMoreMenu();
+        settingsButton.Click += (_, _) => OpenSettings();
+        lockButton.Click += (_, _) => LockNow();
         _header.Controls.Add(lockButton);
-        _header.Controls.Add(_moreButton);
+        _header.Controls.Add(settingsButton);
         _header.Resize += (_, _) =>
         {
-            _moreButton.Location = new Point(_header.Width - S(14) - _moreButton.Width, S(16));
-            lockButton.Location = new Point(_moreButton.Left - S(4) - lockButton.Width, S(16));
+            settingsButton.Location = new Point(_header.Width - S(14) - settingsButton.Width, S(16));
+            lockButton.Location = new Point(settingsButton.Left - S(4) - lockButton.Width, S(16));
         };
 
         var searchWrap = new Panel { Dock = DockStyle.Top, Height = S(52), Padding = new Padding(S(16), S(2), S(16), S(12)), BackColor = Theme.Window };
         _search = new InputBox(Theme.GSearch, "Search passwords") { Dock = DockStyle.Fill };
         searchWrap.Controls.Add(_search);
 
-        _rail = new CategoryRail { Dock = DockStyle.Left, Width = S(196) };
-
         var separatorTop = new Canvas { Dock = DockStyle.Top, Height = 1 };
         separatorTop.Painter = (g, c) => { using var p = new Pen(Theme.Stroke); g.DrawLine(p, 0, 0, c.Width, 0); };
 
+        _rail = new CategoryRail { Dock = DockStyle.Left, Width = S(196) };
         _list = new EntryList(_tips) { Dock = DockStyle.Fill };
 
         var hint = new Canvas { Dock = DockStyle.Bottom, Height = S(28) };
-        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Shift+Enter  username     Ctrl+D  favorite     Right-click  more",
+        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Shift+Enter  username     Ctrl+D  favorite     Ctrl+E  edit",
             Theme.Ui(8.5f), c.ClientRectangle, Theme.SubText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
         var footer = new Canvas { Dock = DockStyle.Bottom, Height = S(64) };
-        footer.Painter = (g, c) =>
-        {
-            using var back = new SolidBrush(Theme.Dark ? Theme.Blend(Theme.Window, Color.Black, 0.18f) : Theme.Blend(Theme.Window, Color.Black, 0.025f));
-            g.FillRectangle(back, c.ClientRectangle);
-            using var p = new Pen(Theme.Stroke);
-            g.DrawLine(p, 0, 0, c.Width, 0);
-        };
-        var add = new PillButton("Add password", primary: true, glyph: Theme.GAdd) { Size = new Size(S(160), S(34)) };
-        var manage = new PillButton("Manage", primary: false, glyph: Theme.GList) { Size = new Size(S(112), S(34)) };
-        add.Click += (_, _) => Finish(Outcome.Add);
-        manage.Click += (_, _) => Finish(Outcome.Manage);
+        footer.Painter = PaintFooter;
+        var add = Button("Add password", true, 160, Theme.GAdd);
+        add.Click += (_, _) => OpenEdit(null);
         footer.Controls.Add(add);
-        footer.Controls.Add(manage);
-        footer.Resize += (_, _) =>
-        {
-            int y = (footer.Height - add.Height) / 2;
-            add.Location = new Point(footer.Width - S(16) - add.Width, y);
-            manage.Location = new Point(add.Left - S(8) - manage.Width, y);
-        };
+        footer.Resize += (_, _) => add.Location = new Point(footer.Width - S(16) - add.Width, (footer.Height - add.Height) / 2);
 
-        // Body: category rail on the left, entries on the right
         var right = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window };
         right.Controls.Add(_list);
         right.Controls.Add(hint);
@@ -172,13 +251,29 @@ sealed class FlyoutForm : Form
 
         _search.Box.TextChanged += (_, _) => ApplyFilter();
         _rail.SelectionChanged += ApplyFilter;
-        _list.EntryActivated += (entry, part) => { if (part == 3) ToggleFavorite(entry); else Copy(entry, part == 1); };
-        _list.EntryMenu += ShowEntryMenu;
+        _list.EntryActivated += (entry, part) =>
+        {
+            switch (part)
+            {
+                case 3: ToggleFavorite(entry); break;
+                case 4: OpenEdit(entry); break;
+                case 5: OpenReveal(entry); break;
+                default: Copy(entry, part == 1); break;
+            }
+        };
+        _list.EntryMenu += (entry, _) => OpenEdit(entry);   // right-click edits (no pop-up menus)
+    }
+
+    void PaintFooter(Graphics g, Canvas c)
+    {
+        using var back = new SolidBrush(Theme.Dark ? Theme.Blend(Theme.Window, Color.Black, 0.18f) : Theme.Blend(Theme.Window, Color.Black, 0.025f));
+        g.FillRectangle(back, c.ClientRectangle);
+        using var p = new Pen(Theme.Stroke);
+        g.DrawLine(p, 0, 0, c.Width, 0);
     }
 
     void PaintHeader(Graphics g, Canvas c)
     {
-        // app badge
         var badge = new Rectangle(c.S(18), c.S(18), c.S(34), c.S(34));
         Theme.FillRound(g, Theme.Accent, new RectangleF(badge.X, badge.Y, badge.Width, badge.Height), c.S(8));
         Theme.Glyph(g, Theme.GLock, 13f, badge, Theme.OnAccent);
@@ -190,13 +285,6 @@ sealed class FlyoutForm : Form
         string sub = n == 1 ? "1 password · unlocked" : $"{n} passwords · unlocked";
         TextRenderer.DrawText(g, sub, Theme.Ui(9), new Rectangle(x, c.S(38), c.Width - x - c.S(100), c.S(18)), Theme.SubText,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-    }
-
-    void RefreshData()
-    {
-        UpdateRail();
-        ApplyFilter();
-        _header.Invalidate();
     }
 
     void UpdateRail()
@@ -231,41 +319,21 @@ sealed class FlyoutForm : Form
     void ToggleFavorite(Entry entry)
     {
         entry.Favorite = !entry.Favorite;
-        try { _vault.Save(); }
-        catch (Exception ex)
-        {
-            entry.Favorite = !entry.Favorite;
-            MessageBox.Show(this, "Could not save the vault:\n" + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
-        }
+        if (!TrySave()) entry.Favorite = !entry.Favorite;
         UpdateRail();
         ApplyFilter(entry);
     }
 
-    void ShowEntryMenu(Entry entry, Point at)
-    {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Copy password", null, (_, _) => Copy(entry, false));
-        if (!string.IsNullOrEmpty(entry.Username))
-            menu.Items.Add("Copy username", null, (_, _) => Copy(entry, true));
-        menu.Items.Add("Show password…", null, (_, _) => { ResultEntry = entry; Finish(Outcome.Reveal); });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(entry.Favorite ? "Remove from favorites" : "Add to favorites", null, (_, _) => ToggleFavorite(entry));
-        menu.Items.Add("Edit…", null, (_, _) => { ResultEntry = entry; Finish(Outcome.Edit); });
-        Theme.StyleMenu(menu);
-        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
-        menu.Show(_list, at);
-    }
-
     void Copy(Entry entry, bool username)
     {
-        if (username && string.IsNullOrEmpty(entry.Username)) { System.Media.SystemSounds.Beep.Play(); return; }
+        if (username && string.IsNullOrEmpty(entry.Username)) { ShowMessage("This entry has no username."); return; }
         try
         {
             SecureClipboard.Copy(username ? entry.Username : entry.Password, _clipboardSeconds);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, "Couldn't copy to the clipboard: " + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowMessage("Couldn't copy to the clipboard: " + ex.Message, Toast.Kind.Error);
             return;
         }
         _list.ShowCopied(entry, username);
@@ -274,45 +342,44 @@ sealed class FlyoutForm : Form
         t.Start();
     }
 
-    void ShowMoreMenu()
+    void LockNow()
     {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Manage passwords…", null, (_, _) => Finish(Outcome.Manage));
-        menu.Items.Add("Import from CSV file…", null, (_, _) => Finish(Outcome.Import));
-        menu.Items.Add("Change master password…", null, (_, _) => Finish(Outcome.ChangeMaster));
-        menu.Items.Add(new ToolStripSeparator());
-        var startup = new ToolStripMenuItem("Start with Windows") { CheckOnClick = true, Checked = Startup.IsEnabled() };
-        startup.CheckedChanged += (_, _) => { try { Startup.Set(startup.Checked); } catch { } };
-        menu.Items.Add(startup);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit TrayVault", null, (_, _) => Finish(Outcome.Exit));
-        Theme.StyleMenu(menu);
-        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
-        menu.Show(_moreButton, new Point(_moreButton.Width, _moreButton.Height), ToolStripDropDownDirection.BelowLeft);
+        _vault.Lock();
+        VaultStateChanged?.Invoke();
+        ShowLocked();
     }
 
     // =====================================================================
-    // Locked view
+    // Locked / first-run view
     // =====================================================================
 
     void BuildLockedView()
     {
         _password = new InputBox(Theme.GKey, "Master password", secret: true);
+        _confirm = new InputBox(Theme.GKey, "Type it again", secret: true);
         _unlockButton = new PillButton("Unlock", primary: true);
         _unlockButton.Click += (_, _) => TryUnlock();
+        var exit = new IconButton("\uE7E8", "Exit TrayVault", _tips) { Size = new Size(S(36), S(36)) };
+        exit.Click += (_, _) => { ExitRequested = true; Dismiss(); };
         _lockedView.Controls.Add(_password);
+        _lockedView.Controls.Add(_confirm);
         _lockedView.Controls.Add(_unlockButton);
+        _lockedView.Controls.Add(exit);
         _lockedView.Painter = PaintLocked;
-        _lockedView.Resize += (_, _) => LayoutLocked();
+        _lockedView.Resize += (_, _) => { LayoutLocked(); exit.Location = new Point(_lockedView.Width - S(14) - exit.Width, S(16)); };
     }
 
-    int LockedTop => Math.Max(S(40), (_lockedView.Height - S(420)) / 2);
+    int LockedTop => Math.Max(S(40), (_lockedView.Height - S(Setup ? 470 : 400)) / 2);
+    int LockedWidth => Math.Min(S(360), _lockedView.Width - S(72));
+    int ButtonY => Setup ? S(350) : S(280);
 
     void LayoutLocked()
     {
-        int w = Math.Min(S(360), _lockedView.Width - S(72)), x = (_lockedView.Width - w) / 2, top = LockedTop;
-        _password.SetBounds(x, top + S(226), w, S(40));
-        _unlockButton.SetBounds(x, top + S(300), w, S(40));
+        int w = LockedWidth, x = (_lockedView.Width - w) / 2, top = LockedTop;
+        _confirm.Visible = Setup;
+        _password.SetBounds(x, top + S(Setup ? 246 : 226), w, S(40));
+        _confirm.SetBounds(x, top + S(296), w, S(40));
+        _unlockButton.SetBounds(x, top + ButtonY, w, S(40));
     }
 
     void PaintLocked(Graphics g, Canvas c)
@@ -323,24 +390,28 @@ sealed class FlyoutForm : Form
         using (var b = new SolidBrush(Theme.Alpha(Theme.Accent, Theme.Dark ? 38 : 28))) g.FillEllipse(b, circle);
         var inner = Rectangle.Inflate(circle, -S(12), -S(12));
         using (var b = new SolidBrush(Theme.Accent)) g.FillEllipse(b, inner);
-        Theme.Glyph(g, Theme.GLock, 22f, inner, Theme.OnAccent);
+        Theme.Glyph(g, Setup ? Theme.GShield : Theme.GLock, 22f, inner, Theme.OnAccent);
 
-        TextRenderer.DrawText(g, "TrayVault is locked", Theme.Display(16), new Rectangle(0, top + S(124), c.Width, S(34)), Theme.Text,
+        string title = Setup ? "Welcome to TrayVault" : "TrayVault is locked";
+        string text = Setup
+            ? "Create a master password (at least 10 characters). You'll type it to unlock your passwords. If you forget it, they can't be recovered."
+            : "Enter your master password to see your passwords.";
+        TextRenderer.DrawText(g, title, Theme.Display(16), new Rectangle(0, top + S(124), c.Width, S(34)), Theme.Text,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        TextRenderer.DrawText(g, "Enter your master password to see your passwords.", Theme.Ui(10),
-            new Rectangle(S(36), top + S(162), c.Width - S(72), S(44)), Theme.SubText,
+        int w = Math.Max(LockedWidth, S(380));
+        TextRenderer.DrawText(g, text, Theme.Ui(10), new Rectangle((c.Width - w) / 2, top + S(162), w, S(70)), Theme.SubText,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
 
         if (_lockError.Length > 0)
-            TextRenderer.DrawText(g, _lockError, Theme.Ui(9.5f), new Rectangle(S(36), top + S(270), c.Width - S(72), S(26)), Theme.Danger,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(g, _lockError, Theme.Ui(9.5f), new Rectangle((c.Width - w) / 2, top + ButtonY + S(52), w, S(70)), Theme.Danger,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak);
 
         var foot = new Rectangle(0, c.Height - S(44), c.Width, S(24));
-        string text = "Stored only on this PC · AES-256 encrypted";
-        int tw = TextRenderer.MeasureText(text, Theme.Ui(8.5f)).Width;
+        string ft = "Stored only on this PC · AES-256 encrypted";
+        int tw = TextRenderer.MeasureText(ft, Theme.Ui(8.5f)).Width;
         int gx = (c.Width - tw - S(20)) / 2;
         Theme.Glyph(g, Theme.GShield, 9f, new Rectangle(gx, foot.Y, S(16), foot.Height), Theme.SubText);
-        TextRenderer.DrawText(g, text, Theme.Ui(8.5f), new Rectangle(gx + S(20), foot.Y, tw + 4, foot.Height), Theme.SubText,
+        TextRenderer.DrawText(g, ft, Theme.Ui(8.5f), new Rectangle(gx + S(20), foot.Y, tw + 4, foot.Height), Theme.SubText,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
     }
 
@@ -352,34 +423,45 @@ sealed class FlyoutForm : Form
 
     async void TryUnlock()
     {
-        if (_unlocking) return;
+        if (_working) return;
         string pw = _password.Box.Text;
-        if (pw.Length == 0) { SetLockError("Please enter your master password."); return; }
+        bool setup = Setup;
+        if (setup)
+        {
+            if (pw.Length < 10) { SetLockError("Use at least 10 characters — a few random words work well."); return; }
+            if (pw != _confirm.Box.Text) { SetLockError("The two passwords don't match."); return; }
+        }
+        else if (pw.Length == 0) { SetLockError("Please enter your master password."); return; }
 
-        _unlocking = true;
+        _working = true;
         _unlockButton.Enabled = false;
-        _unlockButton.Text = "Unlocking…";
+        _unlockButton.Text = setup ? "Creating…" : "Unlocking…";
         SetLockError("");
         bool ok = false;
         try
         {
-            ok = await Task.Run(() => _vault.TryUnlock(pw));
+            if (setup) { await Task.Run(() => _vault.Create(pw)); ok = true; }
+            else ok = await Task.Run(() => _vault.TryUnlock(pw));
         }
         catch (Exception ex)
         {
-            if (!IsDisposed) MessageBox.Show(this, ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!IsDisposed) SetLockError(ex.Message);
+            ok = false;
+            _failures = -1;   // not a wrong password
         }
         if (IsDisposed) return;
 
         if (ok)
         {
-            _password.Box.Clear();
             _failures = 0;
-            ShowView(true);
-            Unlocked?.Invoke();
-            _search.Box.Focus();
+            _working = false;
+            _unlockButton.Enabled = true;
+            VaultStateChanged?.Invoke();
+            ShowList();
+            if (setup) ShowMessage("Your vault is ready. Click “Add password” to save your first one.", Toast.Kind.Success);
+            return;
         }
-        else
+        if (_failures >= 0 && !setup)
         {
             _failures++;
             SetLockError(_failures == 1 ? "That password isn't right. Try again." : $"That password isn't right ({_failures} attempts).");
@@ -388,9 +470,10 @@ sealed class FlyoutForm : Form
             await Task.Delay(Math.Min(_failures, 5) * 600);   // slow down guessing
             if (IsDisposed) return;
         }
-        _unlocking = false;
+        if (_failures < 0) _failures = 0;
+        _working = false;
         _unlockButton.Enabled = true;
-        _unlockButton.Text = "Unlock";
+        _unlockButton.Text = Setup ? "Create vault" : "Unlock";
     }
 
     void Shake()
@@ -406,12 +489,465 @@ sealed class FlyoutForm : Form
         t.Start();
     }
 
-    void ShowView(bool unlocked)
+    // =====================================================================
+    // Add / edit page
+    // =====================================================================
+
+    Entry? _editing;
+    InputBox _editName = null!, _editCategory = null!, _editUser = null!, _editPass = null!;
+    ChoiceChips _editChips = null!;
+    TextBlock _editPassNote = null!;
+    ToggleSwitch _editFav = null!;
+    PillButton _editDelete = null!, _editShowTyping = null!;
+    readonly System.Windows.Forms.Timer _deleteTimer = new() { Interval = 4000 };
+
+    void BuildEditPage()
     {
-        _listView.Visible = unlocked;
-        _lockedView.Visible = !unlocked;
-        if (unlocked) RefreshData();
-        else LayoutLocked();
+        var p = _editPage = new Page("Add password", "", _tips, () => ShowList(_editing));
+        p.AddLabel("Name", gap: 4);
+        _editName = p.AddInput("\uE8EC", "e.g. Office PC (RDP), Gmail, Salary sheet");
+        p.AddLabel("Category");
+        _editCategory = p.AddInput("\uE8FD", "Pick one below, or type a new category");
+        _editChips = new ChoiceChips();
+        p.Add(_editChips, 10, _editChips.Measure);
+        _editChips.Picked += c => _editCategory.Box.Text = c;
+        _editCategory.Box.TextChanged += (_, _) => _editChips.Selected = _editCategory.Box.Text.Trim();
+        p.AddLabel("Username");
+        _editUser = p.AddInput(Theme.GPerson, "Optional");
+        p.AddLabel("Password");
+        _editPass = p.AddInput(Theme.GKey, "Paste or type the password", secret: true);
+
+        var generate = Button("Generate strong password", false, 220, "\uE8B1");
+        _editShowTyping = Button("Show what I type", false, 160, "\uE890");
+        generate.Click += (_, _) =>
+        {
+            _editPass.Box.Text = PasswordGenerator.Generate();
+            _editPassNote.Text = "A strong 20-character password was generated. After saving, copy it from the list.";
+            p.Relayout();
+        };
+        _editShowTyping.Click += (_, _) =>
+        {
+            _editPass.Box.UseSystemPasswordChar = !_editPass.Box.UseSystemPasswordChar;
+            _editShowTyping.Text = _editPass.Box.UseSystemPasswordChar ? "Show what I type" : "Hide what I type";
+        };
+        var row = ButtonRow(S(40), generate, _editShowTyping);
+        p.Add(row, 8, _ => S(40));
+        _editPassNote = p.AddText("", 9f, sub: true, gap: 6);
+
+        _editFav = new ToggleSwitch("Favorite", false) { Description = "Pin it at the top of the list" };
+        p.Add(_editFav, 18, _editFav.Measure);
+
+        var save = Button("Save", true, 120, Theme.GCheck);
+        var cancel = Button("Cancel", false, 100);
+        _editDelete = Button("Delete", false, 130, "\uE74D");
+        save.Click += (_, _) => SaveEdit();
+        cancel.Click += (_, _) => ShowList(_editing);
+        _editDelete.Click += (_, _) => DeleteEdit();
+        _deleteTimer.Tick += (_, _) => DisarmDelete();
+        p.SetButtons(_editDelete, save, cancel);
+        p.DefaultAction = SaveEdit;
+    }
+
+    void OpenEdit(Entry? entry)
+    {
+        ClearSecrets();
+        _editing = entry;
+        _editPage.Title = entry == null ? "Add password" : "Edit password";
+        _editPage.Subtitle = entry == null ? "Saved only on this PC, encrypted" : entry.Name;
+        _editName.Box.Text = entry?.Name ?? "";
+        _editCategory.Box.Text = entry?.Category ?? _rail.SelectedCategory ?? Categories.Default;
+        _editChips.SetItems(Categories.All(_vault.Entries));
+        _editChips.Selected = _editCategory.Box.Text;
+        _editUser.Box.Text = entry?.Username ?? "";
+        _editPass.Box.UseSystemPasswordChar = true;
+        _editShowTyping.Text = "Show what I type";
+        _editPass.Box.PlaceholderText = "";
+        SetCue(_editPass, entry == null ? "Paste or type the password" : "Leave empty to keep the current password");
+        _editPassNote.Text = entry == null ? "" : "The current password stays hidden. Type a new one only if you want to change it.";
+        _editFav.Checked = entry?.Favorite ?? _rail.FavoritesSelected;
+        _editDelete.Visible = entry != null;
+        _editPage.Relayout();
+        Show(_editPage, _editName.Box);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+    static void SetCue(InputBox box, string text)
+    {
+        if (box.Box.IsHandleCreated) SendMessage(box.Box.Handle, 0x1501, (IntPtr)1, text);
+        else box.Box.HandleCreated += (_, _) => SendMessage(box.Box.Handle, 0x1501, (IntPtr)1, text);
+    }
+
+    void SaveEdit()
+    {
+        string name = _editName.Box.Text.Trim();
+        if (name.Length == 0) { ShowMessage("Please enter a name.", Toast.Kind.Error); _editName.Box.Focus(); return; }
+        if (_editing == null && _editPass.Box.Text.Length == 0) { ShowMessage("Please enter the password.", Toast.Kind.Error); _editPass.Box.Focus(); return; }
+
+        var entry = _editing ?? new Entry();
+        var backup = new Entry { Name = entry.Name, Category = entry.Category, Username = entry.Username, Password = entry.Password, Favorite = entry.Favorite, Updated = entry.Updated };
+        string cat = _editCategory.Box.Text.Trim();
+        entry.Name = name;
+        // reuse the existing spelling if a known category was typed in a different case
+        entry.Category = cat.Length == 0 ? Categories.Default :
+            Categories.All(_vault.Entries).FirstOrDefault(c => string.Equals(c, cat, StringComparison.CurrentCultureIgnoreCase)) ?? cat;
+        entry.Username = _editUser.Box.Text.Trim();
+        if (_editPass.Box.Text.Length > 0) entry.Password = _editPass.Box.Text;
+        entry.Favorite = _editFav.Checked;
+        entry.Updated = DateTime.UtcNow;
+
+        bool isNew = _editing == null;
+        if (isNew) _vault.Entries.Add(entry);
+        if (!TrySave())
+        {
+            if (isNew) _vault.Entries.Remove(entry);
+            else { entry.Name = backup.Name; entry.Category = backup.Category; entry.Username = backup.Username; entry.Password = backup.Password; entry.Favorite = backup.Favorite; entry.Updated = backup.Updated; }
+            return;
+        }
+        ShowList(entry);
+        ShowMessage($"“{entry.Name}” saved.", Toast.Kind.Success);
+    }
+
+    void DeleteEdit()
+    {
+        if (_editing == null) return;
+        if (!_editDelete.Danger)
+        {
+            _editDelete.Danger = true;
+            _editDelete.Text = "Click to confirm";
+            _editDelete.Width = S(160);
+            _deleteTimer.Start();
+            return;
+        }
+        var entry = _editing;
+        int index = _vault.Entries.IndexOf(entry);
+        _vault.Entries.Remove(entry);
+        if (!TrySave()) { _vault.Entries.Insert(Math.Max(0, index), entry); return; }
+        _editing = null;
+        ShowList();
+        ShowMessage($"“{entry.Name}” deleted.", Toast.Kind.Success);
+    }
+
+    void DisarmDelete()
+    {
+        _deleteTimer.Stop();
+        if (_editDelete == null || !_editDelete.Danger) return;
+        _editDelete.Danger = false;
+        _editDelete.Text = "Delete";
+        _editDelete.Width = S(130);
+    }
+
+    // =====================================================================
+    // Show password page (asks for the master password again)
+    // =====================================================================
+
+    Entry? _revealing;
+    TextBlock _revealIntro = null!, _revealUserLabel = null!, _revealUser = null!, _revealPassLabel = null!, _revealPass = null!, _revealCountdown = null!;
+    InputBox _revealMaster = null!;
+    PillButton _revealGo = null!, _revealCopy = null!, _revealDone = null!;
+    readonly System.Windows.Forms.Timer _revealTimer = new() { Interval = 1000 };
+    int _revealLeft;
+
+    void BuildRevealPage()
+    {
+        var p = _revealPage = new Page("Show password", "", _tips, () => ShowList(_revealing));
+        _revealIntro = p.AddText("", gap: 4);
+        _revealMaster = p.AddInput(Theme.GKey, "Master password", secret: true, gap: 12);
+
+        _revealUserLabel = p.AddLabel("Username", gap: 4);
+        _revealUser = p.AddText("", 12f, gap: 4);
+        _revealUser.TextFont = new Font("Consolas", 12f);
+        _revealPassLabel = p.AddLabel("Password");
+        _revealPass = p.AddText("", 15f, gap: 4);
+        _revealPass.TextFont = new Font("Consolas", 15f, FontStyle.Bold);
+        _revealCountdown = p.AddText("", 9f, sub: true, gap: 16);
+
+        _revealGo = Button("Show password", true, 160, "\uE890");
+        _revealCopy = Button("Copy password", true, 160, Theme.GCopy);
+        _revealDone = Button("Done", false, 100);
+        _revealGo.Click += (_, _) => RevealCheck();
+        _revealCopy.Click += (_, _) =>
+        {
+            if (_revealing == null) return;
+            try { SecureClipboard.Copy(_revealing.Password, _clipboardSeconds); ShowMessage($"Password copied. It's cleared from the clipboard in {_clipboardSeconds} seconds.", Toast.Kind.Success); }
+            catch (Exception ex) { ShowMessage("Couldn't copy: " + ex.Message, Toast.Kind.Error); }
+        };
+        _revealDone.Click += (_, _) => ShowList(_revealing);
+        _revealTimer.Tick += (_, _) =>
+        {
+            if (--_revealLeft <= 0) { ShowList(_revealing); return; }
+            _revealCountdown.Text = $"Hidden again in {_revealLeft} seconds.";
+        };
+    }
+
+    void OpenReveal(Entry entry)
+    {
+        ClearSecrets();
+        _revealing = entry;
+        _revealPage.Subtitle = entry.Name;
+        _revealIntro.Text = $"For your safety, type your master password again to show the password for “{entry.Name}”.";
+        SetRevealStage(false);
+        Show(_revealPage, _revealMaster.Box);
+    }
+
+    void SetRevealStage(bool shown)
+    {
+        var p = _revealPage;
+        p.SetShown(_revealIntro, !shown);
+        p.SetShown(_revealMaster, !shown);
+        bool hasUser = shown && !string.IsNullOrEmpty(_revealing?.Username);
+        p.SetShown(_revealUserLabel, hasUser);
+        p.SetShown(_revealUser, hasUser);
+        p.SetShown(_revealPassLabel, shown);
+        p.SetShown(_revealPass, shown);
+        p.SetShown(_revealCountdown, shown);
+        _revealGo.Enabled = true;
+        _revealGo.Text = "Show password";
+        if (shown) { p.SetButtons(null, _revealCopy, _revealDone); p.DefaultAction = () => ShowList(_revealing); }
+        else { p.SetButtons(null, _revealGo); p.DefaultAction = RevealCheck; }
+    }
+
+    async void RevealCheck()
+    {
+        if (_working || _revealing == null) return;
+        string master = _revealMaster.Box.Text;
+        if (master.Length == 0) { ShowMessage("Type your master password first.", Toast.Kind.Error); return; }
+        _working = true;
+        _revealGo.Enabled = false;
+        _revealGo.Text = "Checking…";
+        bool ok = false;
+        try { ok = await Task.Run(() => _vault.VerifyMaster(master)); }
+        catch (Exception ex) { if (!IsDisposed) ShowMessage(ex.Message, Toast.Kind.Error); }
+        _working = false;
+        if (IsDisposed || _current != _revealPage || _revealing == null) return;
+        _revealMaster.Box.Clear();
+        if (!ok)
+        {
+            _revealGo.Enabled = true;
+            _revealGo.Text = "Show password";
+            ShowMessage("That master password isn't right.", Toast.Kind.Error);
+            _revealMaster.Box.Focus();
+            return;
+        }
+        _revealUser.Text = _revealing.Username;
+        _revealPass.Text = _revealing.Password;
+        _revealLeft = RevealSeconds;
+        _revealCountdown.Text = $"Hidden again in {_revealLeft} seconds.";
+        SetRevealStage(true);
+        _revealTimer.Start();
+    }
+
+    // =====================================================================
+    // Settings page
+    // =====================================================================
+
+    ToggleSwitch _startup = null!;
+    bool _syncingStartup;
+
+    void BuildSettingsPage()
+    {
+        var p = _settingsPage = new Page("Settings", "TrayVault", _tips, () => ShowList());
+        p.AddLabel("Security", gap: 4);
+        AddRow(p, Theme.GKey, "Change master password", "Choose a new master password for your vault", OpenChangeMaster, 6);
+        AddRow(p, Theme.GLock, "Lock now", "Lock TrayVault until you type your master password again", LockNow, 8);
+
+        p.AddLabel("Passwords", gap: 20);
+        AddRow(p, "\uE8B5", "Import passwords", "Paste lines from a text file, notes or a browser CSV export", OpenImport, 6);
+        AddRow(p, "\uE8AC", "Rename a category", "Rename a category, or merge two categories into one", OpenRename, 8);
+
+        p.AddLabel("General", gap: 20);
+        _startup = new ToggleSwitch("Start with Windows", false) { Description = "Put TrayVault in the tray when you sign in" };
+        p.Add(_startup, 4, _startup.Measure);
+        _startup.CheckedChanged += () =>
+        {
+            if (_syncingStartup) return;
+            try { Startup.Set(_startup.Checked); }
+            catch (Exception ex)
+            {
+                ShowMessage("Couldn't change this setting: " + ex.Message, Toast.Kind.Error);
+                _syncingStartup = true; _startup.Checked = !_startup.Checked; _syncingStartup = false;
+            }
+        };
+        var exit = AddRow(p, "\uE7E8", "Exit TrayVault", "Close TrayVault completely. The tray icon goes away until you start it again.",
+            () => { ExitRequested = true; Dismiss(); }, 8);
+        exit.Danger = true;
+
+        p.AddText("Your passwords are stored only on this PC, encrypted with AES-256 and your Windows account. " +
+                  "TrayVault locks itself after 5 minutes without use, and when you lock Windows.", 9f, sub: true, gap: 24);
+        p.AddText("Vault file: " + _vault.FilePath, 9f, sub: true, gap: 6);
+    }
+
+    SettingRow AddRow(Page p, string glyph, string title, string description, Action click, int gap)
+    {
+        var row = new SettingRow(glyph, title, description);
+        row.Click += (_, _) => click();
+        return p.Add(row, gap, row.Measure);
+    }
+
+    void OpenSettings()
+    {
+        ClearSecrets();
+        _syncingStartup = true;
+        try { _startup.Checked = Startup.IsEnabled(); } catch { }
+        _syncingStartup = false;
+        Show(_settingsPage);
+    }
+
+    // =====================================================================
+    // Change master password page
+    // =====================================================================
+
+    InputBox _changeCurrent = null!, _changeNew = null!, _changeConfirm = null!;
+    PillButton _changeGo = null!;
+
+    void BuildChangePage()
+    {
+        var p = _changePage = new Page("Change master password", "Settings", _tips, OpenSettings);
+        p.AddLabel("Current master password", gap: 4);
+        _changeCurrent = p.AddInput(Theme.GKey, "Your current master password", secret: true);
+        p.AddLabel("New master password");
+        _changeNew = p.AddInput(Theme.GKey, "At least 10 characters", secret: true);
+        p.AddLabel("Type the new one again");
+        _changeConfirm = p.AddInput(Theme.GKey, "Same as above", secret: true);
+        p.AddText("Use a long passphrase, for example 4–5 random words. It's the only thing protecting your passwords " +
+                  "if someone copies the vault file. If you forget it, your passwords can't be recovered.", 9f, sub: true, gap: 14);
+        _changeGo = Button("Change password", true, 170, Theme.GCheck);
+        var cancel = Button("Cancel", false, 100);
+        _changeGo.Click += (_, _) => ChangeMaster();
+        cancel.Click += (_, _) => OpenSettings();
+        p.SetButtons(null, _changeGo, cancel);
+        p.DefaultAction = ChangeMaster;
+    }
+
+    void OpenChangeMaster()
+    {
+        ClearSecrets();
+        Show(_changePage, _changeCurrent.Box);
+    }
+
+    async void ChangeMaster()
+    {
+        if (_working) return;
+        string current = _changeCurrent.Box.Text, next = _changeNew.Box.Text;
+        if (current.Length == 0) { ShowMessage("Type your current master password.", Toast.Kind.Error); return; }
+        if (next.Length < 10) { ShowMessage("The new master password needs at least 10 characters.", Toast.Kind.Error); return; }
+        if (next != _changeConfirm.Box.Text) { ShowMessage("The two new passwords don't match.", Toast.Kind.Error); return; }
+
+        _working = true;
+        _changeGo.Enabled = false;
+        _changeGo.Text = "Changing…";
+        string? error = null;
+        try
+        {
+            if (!await Task.Run(() => _vault.VerifyMaster(current))) error = "That isn't your current master password.";
+            else await Task.Run(() => _vault.ChangeMaster(next));
+        }
+        catch (Exception ex) { error = "Couldn't change the master password: " + ex.Message; }
+        _working = false;
+        if (IsDisposed) return;
+        _changeGo.Enabled = true;
+        _changeGo.Text = "Change password";
+        if (error != null) { ShowMessage(error, Toast.Kind.Error); return; }
+        OpenSettings();
+        ShowMessage("Master password changed.", Toast.Kind.Success);
+    }
+
+    // =====================================================================
+    // Import page
+    // =====================================================================
+
+    TextArea _importArea = null!;
+
+    void BuildImportPage()
+    {
+        var p = _importPage = new Page("Import passwords", "Settings", _tips, OpenSettings);
+        p.AddText("Paste your passwords below, one per line:", gap: 4);
+        p.AddText("name, username, password, category", 10f, bold: true, gap: 6);
+        p.AddText("The category is optional. A CSV export from a browser (with a “password” column) also works. " +
+                  "Lines starting with # are skipped.", 9f, sub: true, gap: 6);
+        _importArea = new TextArea();
+        p.Add(_importArea, 12, _ => Math.Max(S(220), Height - S(520)));
+        p.AddText("Tip: open the old file in Notepad, press Ctrl+A and Ctrl+C, then paste here with Ctrl+V. " +
+                  "Afterwards delete the old file, because it still has your passwords in plain text.", 9f, sub: true, gap: 10);
+        var go = Button("Import", true, 120, "\uE8B5");
+        var cancel = Button("Cancel", false, 100);
+        go.Click += (_, _) => Import();
+        cancel.Click += (_, _) => OpenSettings();
+        p.SetButtons(null, go, cancel);
+        p.DefaultAction = Import;
+    }
+
+    void OpenImport()
+    {
+        ClearSecrets();
+        Show(_importPage, _importArea.Box);
+    }
+
+    void Import()
+    {
+        var lines = _importArea.Box.Text.Split('\n').Select(l => l.TrimEnd('\r'));
+        var (entries, skipped) = Importer.Parse(lines);
+        if (entries.Count == 0) { ShowMessage("No passwords found. Check that each line looks like: name, username, password", Toast.Kind.Error); return; }
+        _vault.Entries.AddRange(entries);
+        if (!TrySave()) { foreach (var e in entries) _vault.Entries.Remove(e); return; }
+        SecureClipboard.ClearNow();   // the pasted text may still be on the clipboard
+        ShowList();
+        ShowMessage($"Imported {entries.Count} password{(entries.Count == 1 ? "" : "s")}" +
+                    (skipped > 0 ? $" ({skipped} incomplete line{(skipped == 1 ? "" : "s")} skipped)." : ".") +
+                    " Remember to delete the file you copied them from.", Toast.Kind.Success);
+    }
+
+    // =====================================================================
+    // Rename category page
+    // =====================================================================
+
+    ChoiceChips _renameFrom = null!;
+    InputBox _renameTo = null!;
+
+    void BuildRenamePage()
+    {
+        var p = _renamePage = new Page("Rename a category", "Settings", _tips, OpenSettings);
+        p.AddLabel("Category to rename", gap: 4);
+        _renameFrom = new ChoiceChips();
+        p.Add(_renameFrom, 8, _renameFrom.Measure);
+        _renameFrom.Picked += c => { _renameTo.Box.Text = c; _renameTo.Box.SelectAll(); _renameTo.Box.Focus(); };
+        p.AddLabel("New name", gap: 20);
+        _renameTo = p.AddInput("\uE8AC", "New category name");
+        p.AddText("Type the name of another category to merge the two.", 9f, sub: true, gap: 8);
+        var go = Button("Rename", true, 120, Theme.GCheck);
+        var cancel = Button("Cancel", false, 100);
+        go.Click += (_, _) => RenameCategory();
+        cancel.Click += (_, _) => OpenSettings();
+        p.SetButtons(null, go, cancel);
+        p.DefaultAction = RenameCategory;
+    }
+
+    void OpenRename()
+    {
+        ClearSecrets();
+        var used = Categories.Sorted(_vault.Entries).Select(e => e.Category).Distinct(StringComparer.CurrentCultureIgnoreCase).ToList();
+        if (used.Count == 0) { ShowMessage("Add a password first — there are no categories to rename yet."); return; }
+        _renameFrom.SetItems(used);
+        string? from = _rail.SelectedCategory ?? used[0];
+        _renameFrom.Selected = from;
+        _renameTo.Box.Text = from;
+        _renamePage.Relayout();
+        Show(_renamePage, _renameTo.Box);
+    }
+
+    void RenameCategory()
+    {
+        string? from = _renameFrom.Selected;
+        string to = _renameTo.Box.Text.Trim();
+        if (from == null) { ShowMessage("Pick the category to rename.", Toast.Kind.Error); return; }
+        if (to.Length == 0) { ShowMessage("Type the new name.", Toast.Kind.Error); return; }
+        to = Categories.All(_vault.Entries).FirstOrDefault(c => string.Equals(c, to, StringComparison.CurrentCultureIgnoreCase)) ?? to;
+        var affected = _vault.Entries.Where(e => string.Equals(e.Category, from, StringComparison.CurrentCultureIgnoreCase)).ToList();
+        foreach (var e in affected) e.Category = to;
+        if (!TrySave()) { foreach (var e in affected) e.Category = from; return; }
+        ShowList();
+        ShowMessage($"“{from}” is now “{to}” ({affected.Count} password{(affected.Count == 1 ? "" : "s")}).", Toast.Kind.Success);
     }
 
     // =====================================================================
@@ -422,20 +958,29 @@ sealed class FlyoutForm : Form
     {
         base.OnKeyDown(e);
         bool handled = true;
-        if (e.KeyCode == Keys.Escape) Dismiss();
-        else if (_lockedView.Visible)
+        if (_current is Page page)
         {
-            if (e.KeyCode == Keys.Enter) TryUnlock();
+            if (e.KeyCode == Keys.Escape) page.Back?.Invoke();
+            else if (e.KeyCode == Keys.Enter && !_importArea.Box.Focused) page.DefaultAction?.Invoke();
+            else handled = false;
+        }
+        else if (_current == _lockedView)
+        {
+            if (e.KeyCode == Keys.Escape) Dismiss();
+            else if (e.KeyCode == Keys.Enter) TryUnlock();
             else handled = false;
         }
         else switch (e.KeyCode)
         {
+            case Keys.Escape: Dismiss(); break;
             case Keys.Down when !e.Control: _list.MoveSelection(1); break;
             case Keys.Up when !e.Control: _list.MoveSelection(-1); break;
             case Keys.PageDown: _list.Page(1); break;
             case Keys.PageUp: _list.Page(-1); break;
             case Keys.Enter when _list.SelectedEntry is { } entry: Copy(entry, e.Shift); break;
             case Keys.D when e.Control && _list.SelectedEntry is { } entry: ToggleFavorite(entry); break;
+            case Keys.E when e.Control && _list.SelectedEntry is { } entry: OpenEdit(entry); break;
+            case Keys.N when e.Control: OpenEdit(null); break;
             case Keys.Up when e.Control: _rail.Step(-1); break;
             case Keys.Down when e.Control: _rail.Step(1); break;
             case Keys.Left when e.Control: _rail.Step(-1); break;
@@ -478,7 +1023,8 @@ sealed class FlyoutForm : Form
     {
         base.OnShown(e);
         Activate();
-        if (_lockedView.Visible) _password.Box.Focus(); else _search.Box.Focus();
+        if (_current == _lockedView) _password.Box.Focus();
+        else if (_current == _listView) _search.Box.Focus();
         if (!NoAnimation) { _animClock.Restart(); _animTimer.Start(); }
     }
 
@@ -514,13 +1060,15 @@ sealed class FlyoutForm : Form
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
-        if (!NoAutoClose && _activatedOnce && !_unlocking) Dismiss();
+        // Clicking elsewhere closes the panel from the list or lock screen, like other tray flyouts.
+        // On a form page it stays open, so you can copy something from another app and come back.
+        if (!NoAutoClose && _activatedOnce && !_working && (_current == _listView || _current == _lockedView)) Dismiss();
     }
 
-    void Finish(Outcome outcome)
+    protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        Result = outcome;
-        Dismiss();
+        ClearSecrets();
+        base.OnFormClosed(e);
     }
 
     /// <summary>Closes with a quick slide/fade out.</summary>
@@ -531,5 +1079,32 @@ sealed class FlyoutForm : Form
         if (NoAnimation || !Visible) { Close(); return; }
         _animClock.Restart();
         _animTimer.Start();
+    }
+
+    // =====================================================================
+    // Screenshots (self-test only)
+    // =====================================================================
+
+    internal void ShowPageForScreens(string page, Entry? entry)
+    {
+        switch (page)
+        {
+            case "edit": OpenEdit(entry); break;
+            case "add": OpenEdit(null); break;
+            case "reveal-ask": OpenReveal(entry!); break;
+            case "reveal-shown":
+                OpenReveal(entry!);
+                _revealUser.Text = entry!.Username;
+                _revealPass.Text = "S4mple-Passw0rd!";
+                _revealLeft = 27;
+                _revealCountdown.Text = $"Hidden again in {_revealLeft} seconds.";
+                SetRevealStage(true);
+                break;
+            case "settings": OpenSettings(); break;
+            case "change": OpenChangeMaster(); break;
+            case "import": OpenImport(); break;
+            case "rename": OpenRename(); break;
+            case "toast": ShowList(); ShowMessage("“Office PC” saved.", Toast.Kind.Success); break;
+        }
     }
 }

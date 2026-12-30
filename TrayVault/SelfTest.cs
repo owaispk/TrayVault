@@ -131,14 +131,13 @@ static class SelfTest
             string suffix = dark ? "dark" : "light";
             Snap(new FlyoutForm(v, 20) { NoAnimation = true, NoAutoClose = true }, $"flyout-{suffix}.png", keepPosition: true);
             Snap(new FlyoutForm(new Vault(path), 20) { NoAnimation = true, NoAutoClose = true }, $"locked-{suffix}.png", keepPosition: true);
-            Snap(new ManageForm(v), $"manage-{suffix}.png");
-
-            var dlg = new FieldForm("Add password", null);
-            dlg.AddText("Name:", "Office PC");
-            dlg.AddText("Username:", @"CORP\owner");
-            dlg.AddText("Password:", "hidden-sample", secret: true);
-            dlg.AddButtons("Save");
-            Snap(dlg, $"dialog-{suffix}.png");
+            Snap(new FlyoutForm(new Vault(Path.Combine(dir, "does-not-exist.dat")), 20) { NoAnimation = true, NoAutoClose = true }, $"setup-{suffix}.png");
+            foreach (var page in new[] { "edit", "add", "reveal-ask", "reveal-shown", "settings", "change", "import", "rename", "toast" })
+            {
+                var f = new FlyoutForm(v, 20) { NoAnimation = true, NoAutoClose = true };
+                f.Shown += (_, _) => f.ShowPageForScreens(page, v.Entries[0]);
+                Snap(f, $"{page}-{suffix}.png");
+            }
         }
         Theme.Load();
         v.Lock();

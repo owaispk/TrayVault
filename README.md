@@ -3,20 +3,27 @@
 A local-only, encrypted password tray app for Windows.
 
 ## Use
-- **Ctrl+Alt+P** or **left-click the lock icon** in the tray: a Windows 11-style panel slides up from the taskbar, filling the screen height. If locked, type your master password right there. Type to search, **Enter** copies the password, **Shift+Enter** copies the username, **Esc** closes. Hovering a row shows buttons to copy the username or password.
+Everything happens in **one tray panel**. TrayVault never opens other windows, message boxes or pop-up menus.
+
+- **Open it:** press **Ctrl+Alt+P**, or click the lock icon in the tray (left or right click). The panel slides up from the taskbar and fills the screen height. Click the icon or press the hotkey again to close it.
+- **Unlock:** type your master password on the panel. On first run, the panel asks you to create one.
+- **Copy:** click a row, or press **Enter**, to copy the password. **Shift+Enter** copies the username. Passwords are never shown when you copy them.
+- **Row buttons** (hover a row): ☆ favorite, 👁 show password, ✏ edit, 👤 copy username, 🔑 copy password. Right-click a row to edit it.
+- **Show password:** click the 👁 button, type your master password again, and the password is shown in the panel for 30 seconds.
+- **Add / edit / delete:** "Add password" at the bottom, or the ✏ button (**Ctrl+E**). Delete is on the edit page and needs a second click to confirm.
+- **Settings** (⚙ at the top): change master password, lock now, import passwords, rename a category, start with Windows, exit.
+- Messages (saved, copied, errors) appear as a short notice at the bottom of the panel.
+- On the list and lock screen, clicking elsewhere closes the panel. On a form page it stays open, so you can copy something from another app; press **Esc** to go back.
 - It follows your Windows light/dark mode and accent colour.
-- **Right-click the icon** to add, manage (edit/delete), import from CSV, change the master password, lock, turn "Start with Windows" on or off, or exit.
-- Passwords are hidden by default. To see one, right-click it and choose **Show password…**. You type your master password again, and the password is shown for 30 seconds.
 
 ## Favorites
-- Click the ☆ star on a row (or press **Ctrl+D**) to make it a favorite. You can also tick **Favorite** in the add/edit dialog.
-- Favorites are pinned in a ⭐ **Favorites** group at the top of the tray panel, so they're the first thing you see.
-- Right-click any row for more options: copy, show password, add or remove favorite, edit.
+- Click the ☆ star on a row (or press **Ctrl+D**), or turn on **Favorite** on the edit page.
+- Favorites are pinned at the top of the list, and have their own entry in the category bar.
 
 ## Categories
 - Preset categories: Remote Desktop, Email, Files & Documents, Websites, Banking, Work, Personal, Other. To create your own, type a new name in the Category box when adding or editing an entry.
 - The tray panel runs the full height of the screen, with categories in a bar on the left (All, Favorites, then each category with its count). Click one, or press **Ctrl+↑/↓**, to show only that category. Type to search names, usernames and categories.
-- In **Manage passwords**, filter by category and use **Rename category…** to rename a category or merge two.
+- To rename a category or merge two, use Settings → Rename a category.
 
 ## Security
 - Vault file: `%APPDATA%\TrayVault\vault.dat` (previous version kept as `vault.dat.bak`). Nothing goes to the cloud.
@@ -25,8 +32,8 @@ A local-only, encrypted password tray app for Windows.
 - Auto-locks after 5 minutes idle, and when you lock Windows, sign out, or the PC sleeps.
 - Limits: an admin who controls the PC could still install a keylogger or read the app's memory while it is unlocked. No app can fully prevent that. Use a long master passphrase. **If you forget it, the passwords can't be recovered.**
 
-## Import format
-One per line: `name,username,password[,category]`. Browser CSV exports with a `password` header column also work. **Delete the source file after importing.**
+## Import
+Settings → Import passwords. Paste lines like `name,username,password[,category]`, or a browser CSV export with a `password` column. After importing, the clipboard is cleared. **Delete the original file**, because it still has your passwords in plain text.
 
 ## Build / reinstall
 ```
