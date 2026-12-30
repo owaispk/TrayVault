@@ -184,7 +184,7 @@ sealed class InputBox : FlatControl
 
 /// <summary>
 /// Vertical category navigation (like the left pane of Windows Settings):
-/// All, Favorites, then one row per category with its icon and count.
+/// Favorites (the main screen), All, then one row per category with its icon and count.
 /// </summary>
 sealed class CategoryRail : FlatControl
 {
@@ -206,12 +206,16 @@ sealed class CategoryRail : FlatControl
 
     public CategoryRail() => BackColor = Theme.Window;
 
+    bool _filled;
+
     public void SetItems(IEnumerable<(string Category, int Count)> categories, int total, int favorites)
     {
-        string keep = SelectedKey;
+        // The first time, open on Favorites (the main screen) when there are any; afterwards keep the user's choice.
+        string keep = _filled ? SelectedKey : FavoritesKey;
+        _filled = true;
         _items.Clear();
-        _items.Add(new Item(AllKey, "All", total));
         if (favorites > 0) _items.Add(new Item(FavoritesKey, "Favorites", favorites));
+        _items.Add(new Item(AllKey, "All", total));
         foreach (var (c, n) in categories) _items.Add(new Item(c, c, n));
         int i = _items.FindIndex(x => string.Equals(x.Key, keep, StringComparison.CurrentCultureIgnoreCase));
         _selected = Math.Max(0, i);

@@ -305,7 +305,8 @@ sealed class FlyoutForm : Form
     {
         string q = _search.Box.Text.Trim();
         string? cat = _rail.SelectedCategory;
-        bool favOnly = _rail.FavoritesSelected;
+        // Searching from the Favorites screen looks through all passwords.
+        bool favOnly = _rail.FavoritesSelected && q.Length == 0;
         bool Match(string s) => s.Contains(q, StringComparison.CurrentCultureIgnoreCase);
 
         var items = Categories.Sorted(_vault.Entries).Where(e =>
@@ -599,7 +600,7 @@ sealed class FlyoutForm : Form
         _editPass.Box.PlaceholderText = "";
         SetCue(_editPass, entry == null ? "Paste or type the password" : "Leave empty to keep the current password");
         _editPassNote.Text = entry == null ? "" : "The current password stays hidden. Type a new one only if you want to change it.";
-        _editFav.Checked = entry?.Favorite ?? _rail.FavoritesSelected;
+        _editFav.Checked = entry?.Favorite ?? false;
         bool hasPin = !string.IsNullOrEmpty(entry?.Pin);
         _removePin = false;
         _editPin.Box.Clear();

@@ -25,7 +25,7 @@ Everything happens in **one tray panel**. TrayVault never opens other windows, m
 
 ## Favorites
 - Click the ☆ star on a row (or press **Ctrl+D**), or turn on **Favorite** on the edit page.
-- Favorites are pinned at the top of the list, and have their own entry in the category bar.
+- **Favorites is the main screen:** when you have favorites, the panel opens on them. Click **All** (or a category) in the bar on the left to see the rest. Typing in the search box always searches all passwords.
 
 ## Categories
 - Preset categories: Remote Desktop, Email, Files & Documents, Websites, Banking, Work, Personal, Other. To create your own, type a new name in the Category box when adding or editing an entry.
