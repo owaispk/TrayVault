@@ -13,6 +13,10 @@ public sealed class Entry
     public string Username { get; set; } = "";
     public string Password { get; set; } = "";
     public bool Favorite { get; set; }
+    /// <summary>Optional PIN (kept hidden like the password).</summary>
+    public string Pin { get; set; } = "";
+    /// <summary>Optional free-text details.</summary>
+    public string Notes { get; set; } = "";
     public DateTime Updated { get; set; } = DateTime.UtcNow;
 }
 

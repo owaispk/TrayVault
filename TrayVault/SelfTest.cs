@@ -22,7 +22,7 @@ static class SelfTest
 
             var v = new Vault(path);
             v.Create(master);
-            v.Entries.Add(new Entry { Name = "Office mail", Category = "Work", Username = "me@work", Password = secret, Favorite = true });
+            v.Entries.Add(new Entry { Name = "Office mail", Category = "Work", Username = "me@work", Password = secret, Favorite = true, Pin = "4821", Notes = "desk 12" });
             v.Save();
             Check("vault file created", File.Exists(path));
             Check("backup kept on save", File.Exists(path + ".bak"));
@@ -39,6 +39,7 @@ static class SelfTest
             Check("entry round-trips", v2.Entries.Count == 1 && v2.Entries[0].Password == secret
                                        && v2.Entries[0].Category == "Work" && v2.Entries[0].Username == "me@work");
             Check("favorite flag round-trips", v2.Entries[0].Favorite);
+            Check("PIN and notes round-trip", v2.Entries[0].Pin == "4821" && v2.Entries[0].Notes == "desk 12");
 
             v2.ChangeMaster("a brand new master passphrase");
             var v3 = new Vault(path);
@@ -66,7 +67,9 @@ static class SelfTest
             var (browser, _) = Importer.Parse([
                 "name,url,username,password,note", "\"Site, Inc\",https://x,bob,\"p,\"\"w\",n"]);
             Check("import browser CSV", browser.Count == 1 && browser[0].Name == "Site, Inc"
-                                        && browser[0].Username == "bob" && browser[0].Password == "p,\"w");
+                                        && browser[0].Username == "bob" && browser[0].Password == "p,\"w" && browser[0].Notes == "n");
+            var (withPin, _) = Importer.Parse(["Office PC,me,pw,Remote Desktop,1234"]);
+            Check("import PIN column", withPin.Count == 1 && withPin[0].Pin == "1234" && withPin[0].Category == "Remote Desktop");
 
             var sorted = Categories.Sorted([
                 new Entry { Name = "z", Category = "Zeta custom" }, new Entry { Name = "b", Category = "Email" },
@@ -99,7 +102,7 @@ static class SelfTest
         var v = new Vault(path);
         v.Create("sample master passphrase");
         v.Entries.AddRange([
-            new Entry { Name = "Office PC", Category = "Remote Desktop", Username = @"CORP\owner", Favorite = true },
+            new Entry { Name = "Office PC", Category = "Remote Desktop", Username = @"CORP\owner", Favorite = true, Notes = "Connect via VPN first. Host: office-pc-12" },
             new Entry { Name = "Build server", Category = "Remote Desktop", Username = "admin" },
             new Entry { Name = "Work mail", Category = "Email", Username = "me@work.example", Favorite = true },
             new Entry { Name = "Gmail", Category = "Email", Username = "me@gmail.example" },
@@ -107,6 +110,7 @@ static class SelfTest
             new Entry { Name = "Bank app", Category = "Banking", Username = "12345" },
         ]);
         foreach (var e in v.Entries) e.Password = "x";
+        v.Entries[0].Pin = "4821";
         v.Save();
 
         // Renders the window off-screen into a bitmap (never captures the desktop)

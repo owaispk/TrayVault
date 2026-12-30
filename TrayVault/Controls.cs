@@ -342,7 +342,7 @@ sealed class EntryList : FlatControl
     float _scroll, _target;
     bool _mouseInside;
     Entry? _copied;
-    bool _copiedUser;
+    string _copiedText = "Copied";
     string? _tipText;
 
     public string EmptyTitle = "No passwords yet";
@@ -418,10 +418,10 @@ sealed class EntryList : FlatControl
         Invalidate();
     }
 
-    public void ShowCopied(Entry e, bool username)
+    public void ShowCopied(Entry e, string text)
     {
         _copied = e;
-        _copiedUser = username;
+        _copiedText = text;
         Invalidate();
     }
 
@@ -536,19 +536,21 @@ sealed class EntryList : FlatControl
             int right = showStar ? StarButton(r).X - S(4) : r.Right - S(12);
             int tw = Math.Max(10, right - tx);
 
-            if (string.IsNullOrEmpty(entry.Username))
+            string subLine = string.IsNullOrEmpty(entry.Pin) ? entry.Username
+                : string.IsNullOrEmpty(entry.Username) ? "PIN saved" : entry.Username + "  ·  PIN saved";
+            if (string.IsNullOrEmpty(subLine))
             {
                 TextRenderer.DrawText(g, entry.Name, Theme.Semibold(10.5f), new Rectangle(tx, r.Y, tw, r.Height), Theme.Text, LeftText);
             }
             else
             {
                 TextRenderer.DrawText(g, entry.Name, Theme.Semibold(10.5f), new Rectangle(tx, r.Y + S(9), tw, S(22)), Theme.Text, LeftText);
-                TextRenderer.DrawText(g, entry.Username, Theme.Ui(9.5f), new Rectangle(tx, r.Y + S(30), tw, S(19)), Theme.SubText, LeftText);
+                TextRenderer.DrawText(g, subLine, Theme.Ui(9.5f), new Rectangle(tx, r.Y + S(30), tw, S(19)), Theme.SubText, LeftText);
             }
 
             if (_copied == entry)
             {
-                string text = _copiedUser ? "Username copied" : "Copied";
+                string text = _copiedText;
                 int w = TextRenderer.MeasureText(text, Theme.Semibold(9), Size.Empty, CenterText).Width + S(36);
                 var pill = new Rectangle(r.Right - S(10) - w, r.Y + (r.Height - S(28)) / 2, w, S(28));
                 Theme.FillRound(g, Theme.Accent, new RectangleF(pill.X, pill.Y, pill.Width, pill.Height), pill.Height / 2f);
@@ -632,7 +634,7 @@ sealed class EntryList : FlatControl
         if (row != _hover || part != _hoverPart) { _hover = row; _hoverPart = part; Invalidate(); }
         string? tip = row < 0 || part == 0 ? null
             : part == 3 ? (_rows[row] is ItemRow { Entry.Favorite: true } ? "Remove from favorites" : "Add to favorites") + " (Ctrl+D)"
-            : part switch { 1 => "Copy username (Shift+Enter)", 2 => "Copy password (Enter)", 4 => "Edit (Ctrl+E)", _ => "Show password" };
+            : part switch { 1 => "Copy username (Shift+Enter)", 2 => "Copy password (Enter)", 4 => "Edit (Ctrl+E)", _ => "Show password and details" };
         if (tip != _tipText) { _tipText = tip; _tips.SetToolTip(this, tip); }
         base.OnMouseMove(e);
     }

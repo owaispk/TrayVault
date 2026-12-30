@@ -4,7 +4,7 @@ namespace TrayVault;
 
 /// <summary>
 /// Imports passwords from a CSV/text file. Two formats:
-///  * no header:  name,username,password[,category]   (one per line, # = comment)
+///  * no header:  name,username,password[,category[,pin]]   (one per line, # = comment)
 ///  * a header row containing a "password" column (e.g. browser exports: name,url,username,password)
 /// </summary>
 static class Importer
@@ -13,7 +13,7 @@ static class Importer
     {
         var result = new List<Entry>();
         int skipped = 0;
-        int nameCol = 0, userCol = 1, passCol = 2, catCol = 3;
+        int nameCol = 0, userCol = 1, passCol = 2, catCol = 3, pinCol = 4, notesCol = -1;
         bool first = true;
 
         foreach (var raw in lines)
@@ -31,6 +31,8 @@ static class Importer
                     nameCol = FirstIndex(lower, "name", "title", "url", "website", "site");
                     userCol = FirstIndex(lower, "username", "user", "login", "email");
                     catCol = FirstIndex(lower, "category", "group", "folder");
+                    pinCol = FirstIndex(lower, "pin", "pin code", "pincode");
+                    notesCol = FirstIndex(lower, "notes", "note", "comment", "comments");
                     continue;
                 }
             }
@@ -41,6 +43,8 @@ static class Importer
                 Name = Get(nameCol),
                 Username = Get(userCol),
                 Password = Get(passCol),
+                Pin = Get(pinCol),
+                Notes = Get(notesCol),
             };
             var cat = Get(catCol);
             if (cat.Length > 0) entry.Category = cat;

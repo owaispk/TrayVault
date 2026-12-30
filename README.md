@@ -16,6 +16,13 @@ Everything happens in **one tray panel**. TrayVault never opens other windows, m
 - On the list and lock screen, clicking elsewhere closes the panel. On a form page it stays open, so you can copy something from another app; press **Esc** to go back.
 - It follows your Windows light/dark mode and accent colour.
 
+## Details (PIN and notes)
+- Each password has an optional **Details** section on its edit page: a **PIN** (hidden like the password) and **Notes**.
+- Rows with a saved PIN show "PIN saved". **Ctrl+Enter** copies the PIN.
+- The 👁 Show page (after your master password) shows the password, PIN and notes, with **Copy PIN** and **Copy password** buttons.
+- To remove a saved PIN, click **Remove saved PIN** on the edit page, then **Save**.
+- Import: a 5th column is the PIN (`name,username,password,category,pin`); CSV files with `pin` / `notes` header columns also work.
+
 ## Favorites
 - Click the ☆ star on a row (or press **Ctrl+D**), or turn on **Favorite** on the edit page.
 - Favorites are pinned at the top of the list, and have their own entry in the category bar.

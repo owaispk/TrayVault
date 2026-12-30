@@ -164,8 +164,12 @@ sealed class FlyoutForm : Form
         _revealTimer.Stop();
         _revealPass.Text = "";
         _revealUser.Text = "";
+        _revealPin.Text = "";
+        _revealNotes.Text = "";
         _revealMaster.Box.Clear();
         _editPass.Box.Clear();
+        _editPin.Box.Clear();
+        _editNotes.Box.Clear();
         _changeCurrent.Box.Clear();
         _changeNew.Box.Clear();
         _changeConfirm.Box.Clear();
@@ -225,7 +229,7 @@ sealed class FlyoutForm : Form
         _list = new EntryList(_tips) { Dock = DockStyle.Fill };
 
         var hint = new Canvas { Dock = DockStyle.Bottom, Height = S(28) };
-        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Shift+Enter  username     Ctrl+D  favorite     Ctrl+E  edit",
+        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Shift+Enter  username     Ctrl+Enter  PIN     Ctrl+E  edit",
             Theme.Ui(8.5f), c.ClientRectangle, Theme.SubText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
         var footer = new Canvas { Dock = DockStyle.Bottom, Height = S(64) };
@@ -258,7 +262,7 @@ sealed class FlyoutForm : Form
                 case 3: ToggleFavorite(entry); break;
                 case 4: OpenEdit(entry); break;
                 case 5: OpenReveal(entry); break;
-                default: Copy(entry, part == 1); break;
+                default: Copy(entry, part == 1 ? CopyWhat.Username : CopyWhat.Password); break;
             }
         };
         _list.EntryMenu += (entry, _) => OpenEdit(entry);   // right-click edits (no pop-up menus)
@@ -307,7 +311,7 @@ sealed class FlyoutForm : Form
         var items = Categories.Sorted(_vault.Entries).Where(e =>
             (cat == null || string.Equals(e.Category, cat, StringComparison.CurrentCultureIgnoreCase)) &&
             (!favOnly || e.Favorite) &&
-            (q.Length == 0 || Match(e.Name) || Match(e.Username) || Match(e.Category)));
+            (q.Length == 0 || Match(e.Name) || Match(e.Username) || Match(e.Category) || Match(e.Notes)));
 
         bool empty = _vault.Entries.Count == 0;
         _list.EmptyTitle = empty ? "No passwords yet" : "No matches";
@@ -324,19 +328,26 @@ sealed class FlyoutForm : Form
         ApplyFilter(entry);
     }
 
-    void Copy(Entry entry, bool username)
+    enum CopyWhat { Password, Username, Pin }
+
+    void Copy(Entry entry, CopyWhat what)
     {
-        if (username && string.IsNullOrEmpty(entry.Username)) { ShowMessage("This entry has no username."); return; }
+        string value = what switch { CopyWhat.Username => entry.Username, CopyWhat.Pin => entry.Pin, _ => entry.Password };
+        if (value.Length == 0)
+        {
+            ShowMessage(what == CopyWhat.Pin ? "This entry has no PIN. Add one on its edit page (Ctrl+E)." : "This entry has no username.");
+            return;
+        }
         try
         {
-            SecureClipboard.Copy(username ? entry.Username : entry.Password, _clipboardSeconds);
+            SecureClipboard.Copy(value, _clipboardSeconds);
         }
         catch (Exception ex)
         {
             ShowMessage("Couldn't copy to the clipboard: " + ex.Message, Toast.Kind.Error);
             return;
         }
-        _list.ShowCopied(entry, username);
+        _list.ShowCopied(entry, what switch { CopyWhat.Username => "Username copied", CopyWhat.Pin => "PIN copied", _ => "Copied" });
         var t = new System.Windows.Forms.Timer { Interval = 700 };
         t.Tick += (_, _) => { t.Dispose(); Dismiss(); };
         t.Start();
@@ -494,9 +505,13 @@ sealed class FlyoutForm : Form
     // =====================================================================
 
     Entry? _editing;
-    InputBox _editName = null!, _editCategory = null!, _editUser = null!, _editPass = null!;
+    InputBox _editName = null!, _editCategory = null!, _editUser = null!, _editPass = null!, _editPin = null!;
+    TextArea _editNotes = null!;
+    PillButton _editRemovePin = null!;
+    bool _removePin;
     ChoiceChips _editChips = null!;
-    TextBlock _editPassNote = null!;
+    TextBlock _editPassNote = null!, _editPinNote = null!;
+    const string PinKeepText = "A PIN is saved and stays hidden. Type a new one only if you want to change it.";
     ToggleSwitch _editFav = null!;
     PillButton _editDelete = null!, _editShowTyping = null!;
     readonly System.Windows.Forms.Timer _deleteTimer = new() { Interval = 4000 };
@@ -534,6 +549,26 @@ sealed class FlyoutForm : Form
         p.Add(row, 8, _ => S(40));
         _editPassNote = p.AddText("", 9f, sub: true, gap: 6);
 
+        p.AddText("Details", 11f, bold: true, gap: 26);
+        p.AddText("Optional extra information for this account. It's encrypted along with your passwords.", 9f, sub: true, gap: 2);
+        p.AddLabel("PIN", gap: 12);
+        _editPin = p.AddInput("\uE8D7", "PIN, if this account has one", secret: true);
+        _editRemovePin = Button("Remove saved PIN", false, 170, "\uE74D");
+        _editRemovePin.Click += (_, _) =>
+        {
+            _removePin = !_removePin;
+            _editRemovePin.Text = _removePin ? "Keep saved PIN" : "Remove saved PIN";
+            _editPinNote.Text = _removePin ? "The saved PIN will be removed when you click Save." : PinKeepText;
+            _editPage.Relayout();
+        };
+        p.Add(ButtonRow(S(40), _editRemovePin), 8, _ => S(40));
+        _editPinNote = p.AddText("", 9f, sub: true, gap: 6);
+        p.AddLabel("Notes");
+        _editNotes = new TextArea();
+        _editNotes.Box.Font = Theme.Ui(10);
+        _editNotes.Box.WordWrap = true;
+        p.Add(_editNotes, 6, _ => S(96));
+
         _editFav = new ToggleSwitch("Favorite", false) { Description = "Pin it at the top of the list" };
         p.Add(_editFav, 18, _editFav.Measure);
 
@@ -565,6 +600,14 @@ sealed class FlyoutForm : Form
         SetCue(_editPass, entry == null ? "Paste or type the password" : "Leave empty to keep the current password");
         _editPassNote.Text = entry == null ? "" : "The current password stays hidden. Type a new one only if you want to change it.";
         _editFav.Checked = entry?.Favorite ?? _rail.FavoritesSelected;
+        bool hasPin = !string.IsNullOrEmpty(entry?.Pin);
+        _removePin = false;
+        _editPin.Box.Clear();
+        SetCue(_editPin, hasPin ? "Leave empty to keep the saved PIN" : "PIN, if this account has one");
+        _editRemovePin.Text = "Remove saved PIN";
+        _editPage.SetShown(_editRemovePin.Parent!, hasPin);
+        _editPinNote.Text = hasPin ? PinKeepText : "";
+        _editNotes.Box.Text = entry?.Notes ?? "";
         _editDelete.Visible = entry != null;
         _editPage.Relayout();
         Show(_editPage, _editName.Box);
@@ -586,7 +629,7 @@ sealed class FlyoutForm : Form
         if (_editing == null && _editPass.Box.Text.Length == 0) { ShowMessage("Please enter the password.", Toast.Kind.Error); _editPass.Box.Focus(); return; }
 
         var entry = _editing ?? new Entry();
-        var backup = new Entry { Name = entry.Name, Category = entry.Category, Username = entry.Username, Password = entry.Password, Favorite = entry.Favorite, Updated = entry.Updated };
+        var backup = new Entry { Name = entry.Name, Category = entry.Category, Username = entry.Username, Password = entry.Password, Favorite = entry.Favorite, Updated = entry.Updated, Pin = entry.Pin, Notes = entry.Notes };
         string cat = _editCategory.Box.Text.Trim();
         entry.Name = name;
         // reuse the existing spelling if a known category was typed in a different case
@@ -595,6 +638,9 @@ sealed class FlyoutForm : Form
         entry.Username = _editUser.Box.Text.Trim();
         if (_editPass.Box.Text.Length > 0) entry.Password = _editPass.Box.Text;
         entry.Favorite = _editFav.Checked;
+        if (_editPin.Box.Text.Length > 0) entry.Pin = _editPin.Box.Text.Trim();
+        else if (_removePin) entry.Pin = "";
+        entry.Notes = _editNotes.Box.Text.Trim();
         entry.Updated = DateTime.UtcNow;
 
         bool isNew = _editing == null;
@@ -602,7 +648,7 @@ sealed class FlyoutForm : Form
         if (!TrySave())
         {
             if (isNew) _vault.Entries.Remove(entry);
-            else { entry.Name = backup.Name; entry.Category = backup.Category; entry.Username = backup.Username; entry.Password = backup.Password; entry.Favorite = backup.Favorite; entry.Updated = backup.Updated; }
+            else { entry.Name = backup.Name; entry.Category = backup.Category; entry.Username = backup.Username; entry.Password = backup.Password; entry.Favorite = backup.Favorite; entry.Updated = backup.Updated; entry.Pin = backup.Pin; entry.Notes = backup.Notes; }
             return;
         }
         ShowList(entry);
@@ -644,6 +690,8 @@ sealed class FlyoutForm : Form
 
     Entry? _revealing;
     TextBlock _revealIntro = null!, _revealUserLabel = null!, _revealUser = null!, _revealPassLabel = null!, _revealPass = null!, _revealCountdown = null!;
+    TextBlock _revealPinLabel = null!, _revealPin = null!, _revealNotesLabel = null!, _revealNotes = null!;
+    PillButton _revealCopyPin = null!;
     InputBox _revealMaster = null!;
     PillButton _revealGo = null!, _revealCopy = null!, _revealDone = null!;
     readonly System.Windows.Forms.Timer _revealTimer = new() { Interval = 1000 };
@@ -661,11 +709,23 @@ sealed class FlyoutForm : Form
         _revealPassLabel = p.AddLabel("Password");
         _revealPass = p.AddText("", 15f, gap: 4);
         _revealPass.TextFont = new Font("Consolas", 15f, FontStyle.Bold);
+        _revealPinLabel = p.AddLabel("PIN");
+        _revealPin = p.AddText("", 15f, gap: 4);
+        _revealPin.TextFont = new Font("Consolas", 15f, FontStyle.Bold);
+        _revealNotesLabel = p.AddLabel("Notes");
+        _revealNotes = p.AddText("", 10f, gap: 4);
         _revealCountdown = p.AddText("", 9f, sub: true, gap: 16);
 
         _revealGo = Button("Show password", true, 160, "\uE890");
         _revealCopy = Button("Copy password", true, 160, Theme.GCopy);
         _revealDone = Button("Done", false, 100);
+        _revealCopyPin = Button("Copy PIN", false, 120, Theme.GCopy);
+        _revealCopyPin.Click += (_, _) =>
+        {
+            if (_revealing == null) return;
+            try { SecureClipboard.Copy(_revealing.Pin, _clipboardSeconds); ShowMessage($"PIN copied. It's cleared from the clipboard in {_clipboardSeconds} seconds.", Toast.Kind.Success); }
+            catch (Exception ex) { ShowMessage("Couldn't copy: " + ex.Message, Toast.Kind.Error); }
+        };
         _revealGo.Click += (_, _) => RevealCheck();
         _revealCopy.Click += (_, _) =>
         {
@@ -686,7 +746,7 @@ sealed class FlyoutForm : Form
         ClearSecrets();
         _revealing = entry;
         _revealPage.Subtitle = entry.Name;
-        _revealIntro.Text = $"For your safety, type your master password again to show the password for “{entry.Name}”.";
+        _revealIntro.Text = $"For your safety, type your master password again to show the password and details for “{entry.Name}”.";
         SetRevealStage(false);
         Show(_revealPage, _revealMaster.Box);
     }
@@ -701,10 +761,21 @@ sealed class FlyoutForm : Form
         p.SetShown(_revealUser, hasUser);
         p.SetShown(_revealPassLabel, shown);
         p.SetShown(_revealPass, shown);
+        bool hasPin = shown && !string.IsNullOrEmpty(_revealing?.Pin);
+        bool hasNotes = shown && !string.IsNullOrEmpty(_revealing?.Notes);
+        p.SetShown(_revealPinLabel, hasPin);
+        p.SetShown(_revealPin, hasPin);
+        p.SetShown(_revealNotesLabel, hasNotes);
+        p.SetShown(_revealNotes, hasNotes);
         p.SetShown(_revealCountdown, shown);
         _revealGo.Enabled = true;
         _revealGo.Text = "Show password";
-        if (shown) { p.SetButtons(null, _revealCopy, _revealDone); p.DefaultAction = () => ShowList(_revealing); }
+        if (shown)
+        {
+            if (hasPin) p.SetButtons(null, _revealCopy, _revealCopyPin, _revealDone);
+            else p.SetButtons(null, _revealCopy, _revealDone);
+            p.DefaultAction = () => ShowList(_revealing);
+        }
         else { p.SetButtons(null, _revealGo); p.DefaultAction = RevealCheck; }
     }
 
@@ -732,6 +803,8 @@ sealed class FlyoutForm : Form
         }
         _revealUser.Text = _revealing.Username;
         _revealPass.Text = _revealing.Password;
+        _revealPin.Text = _revealing.Pin;
+        _revealNotes.Text = _revealing.Notes;
         _revealLeft = RevealSeconds;
         _revealCountdown.Text = $"Hidden again in {_revealLeft} seconds.";
         SetRevealStage(true);
@@ -961,7 +1034,7 @@ sealed class FlyoutForm : Form
         if (_current is Page page)
         {
             if (e.KeyCode == Keys.Escape) page.Back?.Invoke();
-            else if (e.KeyCode == Keys.Enter && !_importArea.Box.Focused) page.DefaultAction?.Invoke();
+            else if (e.KeyCode == Keys.Enter && !_importArea.Box.Focused && !_editNotes.Box.Focused) page.DefaultAction?.Invoke();
             else handled = false;
         }
         else if (_current == _lockedView)
@@ -977,7 +1050,8 @@ sealed class FlyoutForm : Form
             case Keys.Up when !e.Control: _list.MoveSelection(-1); break;
             case Keys.PageDown: _list.Page(1); break;
             case Keys.PageUp: _list.Page(-1); break;
-            case Keys.Enter when _list.SelectedEntry is { } entry: Copy(entry, e.Shift); break;
+            case Keys.Enter when e.Control && _list.SelectedEntry is { } entry: Copy(entry, CopyWhat.Pin); break;
+            case Keys.Enter when _list.SelectedEntry is { } entry: Copy(entry, e.Shift ? CopyWhat.Username : CopyWhat.Password); break;
             case Keys.D when e.Control && _list.SelectedEntry is { } entry: ToggleFavorite(entry); break;
             case Keys.E when e.Control && _list.SelectedEntry is { } entry: OpenEdit(entry); break;
             case Keys.N when e.Control: OpenEdit(null); break;
@@ -1096,6 +1170,8 @@ sealed class FlyoutForm : Form
                 OpenReveal(entry!);
                 _revealUser.Text = entry!.Username;
                 _revealPass.Text = "S4mple-Passw0rd!";
+                _revealPin.Text = entry.Pin;
+                _revealNotes.Text = entry.Notes;
                 _revealLeft = 27;
                 _revealCountdown.Text = $"Hidden again in {_revealLeft} seconds.";
                 SetRevealStage(true);
