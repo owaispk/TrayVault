@@ -25,7 +25,7 @@ sealed class FlyoutForm : Form
     readonly Panel _listView = new() { Dock = DockStyle.Fill };
     Canvas _header = null!;
     InputBox _search = null!;
-    ChipBar _chips = null!;
+    CategoryRail _rail = null!;
     EntryList _list = null!;
     IconButton _moreButton = null!;
 
@@ -63,8 +63,9 @@ sealed class FlyoutForm : Form
         Text = "TrayVault";
         Icon = Theme.WindowIcon;
 
+        // Full height of the screen (minus the taskbar and a small margin), wide enough for the category rail.
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Size = new Size(S(396), Math.Min(S(620), area.Height - S(24)));
+        Size = new Size(Math.Min(S(600), area.Width - S(24)), area.Height - S(24));
 
         BuildListView();
         BuildLockedView();
@@ -122,9 +123,7 @@ sealed class FlyoutForm : Form
         _search = new InputBox(Theme.GSearch, "Search passwords") { Dock = DockStyle.Fill };
         searchWrap.Controls.Add(_search);
 
-        var chipWrap = new Panel { Dock = DockStyle.Top, Height = S(42), Padding = new Padding(S(16), 0, S(16), S(10)), BackColor = Theme.Window };
-        _chips = new ChipBar { Dock = DockStyle.Fill };
-        chipWrap.Controls.Add(_chips);
+        _rail = new CategoryRail { Dock = DockStyle.Left, Width = S(196) };
 
         var separatorTop = new Canvas { Dock = DockStyle.Top, Height = 1 };
         separatorTop.Painter = (g, c) => { using var p = new Pen(Theme.Stroke); g.DrawLine(p, 0, 0, c.Width, 0); };
@@ -132,7 +131,7 @@ sealed class FlyoutForm : Form
         _list = new EntryList(_tips) { Dock = DockStyle.Fill };
 
         var hint = new Canvas { Dock = DockStyle.Bottom, Height = S(28) };
-        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Ctrl+D  favorite     Right-click  more options",
+        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Shift+Enter  username     Ctrl+D  favorite     Right-click  more",
             Theme.Ui(8.5f), c.ClientRectangle, Theme.SubText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
         var footer = new Canvas { Dock = DockStyle.Bottom, Height = S(64) };
@@ -156,17 +155,23 @@ sealed class FlyoutForm : Form
             manage.Location = new Point(add.Left - S(8) - manage.Width, y);
         };
 
+        // Body: category rail on the left, entries on the right
+        var right = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window };
+        right.Controls.Add(_list);
+        right.Controls.Add(hint);
+        var body = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Window };
+        body.Controls.Add(right);
+        body.Controls.Add(_rail);
+
         // Dock order: Fill first, outermost edges last
-        _listView.Controls.Add(_list);
-        _listView.Controls.Add(hint);
+        _listView.Controls.Add(body);
         _listView.Controls.Add(footer);
         _listView.Controls.Add(separatorTop);
-        _listView.Controls.Add(chipWrap);
         _listView.Controls.Add(searchWrap);
         _listView.Controls.Add(_header);
 
         _search.Box.TextChanged += (_, _) => ApplyFilter();
-        _chips.SelectionChanged += ApplyFilter;
+        _rail.SelectionChanged += ApplyFilter;
         _list.EntryActivated += (entry, part) => { if (part == 3) ToggleFavorite(entry); else Copy(entry, part == 1); };
         _list.EntryMenu += ShowEntryMenu;
     }
@@ -189,12 +194,17 @@ sealed class FlyoutForm : Form
 
     void RefreshData()
     {
-        var categories = Categories.Sorted(_vault.Entries).Select(e => e.Category)
-            .Distinct(StringComparer.CurrentCultureIgnoreCase).ToList();
-        _chips.SetItems(categories, _chips.SelectedCategory);
-        _chips.Parent!.Visible = categories.Count > 1;
+        UpdateRail();
         ApplyFilter();
         _header.Invalidate();
+    }
+
+    void UpdateRail()
+    {
+        var categories = Categories.Sorted(_vault.Entries)
+            .GroupBy(e => e.Category, StringComparer.CurrentCultureIgnoreCase)
+            .Select(g => (g.Key, g.Count()));
+        _rail.SetItems(categories, _vault.Entries.Count, _vault.Entries.Count(e => e.Favorite));
     }
 
     void ApplyFilter() => ApplyFilter(null);
@@ -202,18 +212,20 @@ sealed class FlyoutForm : Form
     void ApplyFilter(Entry? keep)
     {
         string q = _search.Box.Text.Trim();
-        string? cat = _chips.SelectedCategory;
+        string? cat = _rail.SelectedCategory;
+        bool favOnly = _rail.FavoritesSelected;
         bool Match(string s) => s.Contains(q, StringComparison.CurrentCultureIgnoreCase);
 
         var items = Categories.Sorted(_vault.Entries).Where(e =>
             (cat == null || string.Equals(e.Category, cat, StringComparison.CurrentCultureIgnoreCase)) &&
+            (!favOnly || e.Favorite) &&
             (q.Length == 0 || Match(e.Name) || Match(e.Username) || Match(e.Category)));
 
         bool empty = _vault.Entries.Count == 0;
         _list.EmptyTitle = empty ? "No passwords yet" : "No matches";
         _list.EmptyHint = empty ? "Click “Add password” below to save your first one." : "Try a different search or category.";
         // First screen (no search, "All"): favorites are pinned in their own group at the top.
-        _list.SetEntries(items, groupHeaders: cat == null, favoritesFirst: q.Length == 0, keep: keep);
+        _list.SetEntries(items, groupHeaders: cat == null, favoritesFirst: q.Length == 0 && !favOnly, keep: keep);
     }
 
     void ToggleFavorite(Entry entry)
@@ -225,6 +237,7 @@ sealed class FlyoutForm : Form
             entry.Favorite = !entry.Favorite;
             MessageBox.Show(this, "Could not save the vault:\n" + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+        UpdateRail();
         ApplyFilter(entry);
     }
 
@@ -297,7 +310,7 @@ sealed class FlyoutForm : Form
 
     void LayoutLocked()
     {
-        int x = S(36), w = _lockedView.Width - S(72), top = LockedTop;
+        int w = Math.Min(S(360), _lockedView.Width - S(72)), x = (_lockedView.Width - w) / 2, top = LockedTop;
         _password.SetBounds(x, top + S(226), w, S(40));
         _unlockButton.SetBounds(x, top + S(300), w, S(40));
     }
@@ -417,14 +430,16 @@ sealed class FlyoutForm : Form
         }
         else switch (e.KeyCode)
         {
-            case Keys.Down: _list.MoveSelection(1); break;
-            case Keys.Up: _list.MoveSelection(-1); break;
+            case Keys.Down when !e.Control: _list.MoveSelection(1); break;
+            case Keys.Up when !e.Control: _list.MoveSelection(-1); break;
             case Keys.PageDown: _list.Page(1); break;
             case Keys.PageUp: _list.Page(-1); break;
             case Keys.Enter when _list.SelectedEntry is { } entry: Copy(entry, e.Shift); break;
             case Keys.D when e.Control && _list.SelectedEntry is { } entry: ToggleFavorite(entry); break;
-            case Keys.Left when e.Control: _chips.Step(-1); break;
-            case Keys.Right when e.Control: _chips.Step(1); break;
+            case Keys.Up when e.Control: _rail.Step(-1); break;
+            case Keys.Down when e.Control: _rail.Step(1); break;
+            case Keys.Left when e.Control: _rail.Step(-1); break;
+            case Keys.Right when e.Control: _rail.Step(1); break;
             default: handled = false; break;
         }
         if (handled) e.Handled = e.SuppressKeyPress = true;

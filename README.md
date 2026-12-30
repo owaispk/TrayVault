@@ -3,7 +3,7 @@
 A local-only, encrypted password tray app for Windows.
 
 ## Use
-- **Ctrl+Alt+P** or **left-click the lock icon** in the tray: a Windows 11-style panel slides up from the taskbar. If locked, type your master password right there. Type to search, **Enter** copies the password, **Shift+Enter** copies the username, **Esc** closes. Hovering a row shows buttons to copy the username or password.
+- **Ctrl+Alt+P** or **left-click the lock icon** in the tray: a Windows 11-style panel slides up from the taskbar, filling the screen height. If locked, type your master password right there. Type to search, **Enter** copies the password, **Shift+Enter** copies the username, **Esc** closes. Hovering a row shows buttons to copy the username or password.
 - It follows your Windows light/dark mode and accent colour.
 - **Right-click the icon** to add, manage (edit/delete), import from CSV, change the master password, lock, turn "Start with Windows" on or off, or exit.
 - Passwords are hidden by default. To see one, right-click it and choose **Show password…**. You type your master password again, and the password is shown for 30 seconds.
@@ -15,7 +15,7 @@ A local-only, encrypted password tray app for Windows.
 
 ## Categories
 - Preset categories: Remote Desktop, Email, Files & Documents, Websites, Banking, Work, Personal, Other. To create your own, type a new name in the Category box when adding or editing an entry.
-- The picker groups entries under category headings. Use the dropdown or **Ctrl+←/→** to show one category, or type to search names, usernames and categories.
+- The tray panel runs the full height of the screen, with categories in a bar on the left (All, Favorites, then each category with its count). Click one, or press **Ctrl+↑/↓**, to show only that category. Type to search names, usernames and categories.
 - In **Manage passwords**, filter by category and use **Rename category…** to rename a category or merge two.
 
 ## Security

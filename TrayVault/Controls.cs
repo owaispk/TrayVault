@@ -303,6 +303,148 @@ sealed class ChipBar : FlatControl
 }
 
 /// <summary>
+/// Vertical category navigation (like the left pane of Windows Settings):
+/// All, Favorites, then one row per category with its icon and count.
+/// </summary>
+sealed class CategoryRail : FlatControl
+{
+    public const string AllKey = "\u0001all", FavoritesKey = "\u0001fav";
+    sealed record Item(string Key, string Label, int Count);
+
+    readonly List<Item> _items = new();
+    int _selected, _hover = -1, _scroll;
+
+    public event Action? SelectionChanged;
+
+    /// <summary>Selected real category, or null for All / Favorites.</summary>
+    public string? SelectedCategory => _selected < _items.Count && !_items[_selected].Key.StartsWith('\u0001') ? _items[_selected].Key : null;
+    public bool FavoritesSelected => _selected < _items.Count && _items[_selected].Key == FavoritesKey;
+    string SelectedKey => _selected < _items.Count ? _items[_selected].Key : AllKey;
+
+    int RowH => S(40);
+    int TitleH => S(34);
+
+    public CategoryRail() => BackColor = Theme.Window;
+
+    public void SetItems(IEnumerable<(string Category, int Count)> categories, int total, int favorites)
+    {
+        string keep = SelectedKey;
+        _items.Clear();
+        _items.Add(new Item(AllKey, "All", total));
+        if (favorites > 0) _items.Add(new Item(FavoritesKey, "Favorites", favorites));
+        foreach (var (c, n) in categories) _items.Add(new Item(c, c, n));
+        int i = _items.FindIndex(x => string.Equals(x.Key, keep, StringComparison.CurrentCultureIgnoreCase));
+        _selected = Math.Max(0, i);
+        ClampScroll();
+        Invalidate();
+    }
+
+    public void Step(int delta)
+    {
+        int n = _items.Count;
+        if (n == 0) return;
+        Select((_selected + delta + n) % n);
+    }
+
+    void Select(int i)
+    {
+        if (i == _selected) return;
+        _selected = i;
+        EnsureVisible(i);
+        Invalidate();
+        SelectionChanged?.Invoke();
+    }
+
+    int RowTop(int i) => TitleH + i * RowH - _scroll;
+    int ContentH => TitleH + _items.Count * RowH + S(8);
+    void ClampScroll() => _scroll = Math.Clamp(_scroll, 0, Math.Max(0, ContentH - Height));
+
+    void EnsureVisible(int i)
+    {
+        int t = TitleH + i * RowH;
+        if (t < _scroll + TitleH) _scroll = t - TitleH;
+        else if (t + RowH > _scroll + Height) _scroll = t + RowH - Height + S(4);
+        ClampScroll();
+    }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); ClampScroll(); }
+
+    int HitTest(Point p)
+    {
+        if (p.Y < TitleH - _scroll && _scroll == 0) return -1;
+        for (int i = 0; i < _items.Count; i++)
+            if (p.Y >= RowTop(i) && p.Y < RowTop(i) + RowH) return i;
+        return -1;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        int h = HitTest(e.Location);
+        if (h != _hover) { _hover = h; Invalidate(); }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { _hover = -1; Invalidate(); base.OnMouseLeave(e); }
+
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        int h = HitTest(e.Location);
+        if (h >= 0) Select(h);
+        base.OnMouseClick(e);
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        _scroll -= e.Delta / 2;
+        ClampScroll();
+        Invalidate();
+        base.OnMouseWheel(e);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Theme.Window);
+        Smooth(g);
+
+        TextRenderer.DrawText(g, "CATEGORIES", Theme.Semibold(8f), new Rectangle(S(20), S(6) - _scroll, Width - S(28), TitleH - S(8)),
+            Theme.SubText, LeftText);
+
+        for (int i = 0; i < _items.Count; i++)
+        {
+            var it = _items[i];
+            var r = new Rectangle(S(8), RowTop(i) + S(2), Width - S(16), RowH - S(4));
+            if (r.Bottom < 0 || r.Top > Height) continue;
+            bool sel = i == _selected, hov = i == _hover;
+            if (sel || hov)
+                Theme.FillRound(g, sel ? Theme.Selected : Theme.Hover, new RectangleF(r.X, r.Y, r.Width, r.Height), S(5));
+            if (sel)
+                Theme.FillRound(g, Theme.Accent, new RectangleF(r.X, r.Y + r.Height / 2f - S(8), S(3), S(16)), S(1.5f));
+
+            string? glyph; Color color;
+            if (it.Key == AllKey) { glyph = Theme.GList; color = Theme.Accent; }
+            else if (it.Key == FavoritesKey) { glyph = Theme.GStarFilled; color = Theme.Gold; }
+            else (glyph, color) = Theme.CategoryVisual(it.Key);
+
+            var icon = new Rectangle(r.X + S(10), r.Y, S(22), r.Height);
+            if (glyph != null) Theme.Glyph(g, glyph, 10.5f, icon, color);
+            else TextRenderer.DrawText(g, Theme.Initials(it.Label), Theme.Semibold(8.5f), icon, color, CenterText);
+
+            string count = it.Count.ToString();
+            int cw = TextRenderer.MeasureText(count, Theme.Ui(9), Size.Empty, CenterText).Width;
+            TextRenderer.DrawText(g, count, Theme.Ui(9), new Rectangle(r.Right - S(10) - cw, r.Y, cw, r.Height), Theme.SubText, CenterText);
+            int lx = icon.Right + S(8);
+            TextRenderer.DrawText(g, it.Label, sel ? Theme.Semibold(9.5f) : Theme.Ui(9.5f),
+                new Rectangle(lx, r.Y, r.Right - S(16) - cw - lx, r.Height), Theme.Text, LeftText);
+        }
+
+        // divider between the rail and the list
+        using var pen = new Pen(Theme.Stroke);
+        g.DrawLine(pen, Width - 1, 0, Width - 1, Height);
+    }
+}
+
+/// <summary>
 /// Owner-drawn list of entries with category headers, icons, usernames and hover actions.
 /// Passwords are never drawn.
 /// </summary>
