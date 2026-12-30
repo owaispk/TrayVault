@@ -8,9 +8,11 @@ namespace TrayVault;
 /// </summary>
 sealed class FlyoutForm : Form
 {
-    public enum Outcome { None, Add, Manage, Import, ChangeMaster, Lock, Exit }
+    public enum Outcome { None, Add, Manage, Import, ChangeMaster, Lock, Exit, Reveal, Edit }
 
     public Outcome Result { get; private set; }
+    /// <summary>The entry for Outcome.Reveal / Outcome.Edit.</summary>
+    public Entry? ResultEntry { get; private set; }
     public bool NoAnimation;   // for screenshots/tests
     public bool NoAutoClose;   // for screenshots/tests
     public event Action? Unlocked;
@@ -130,7 +132,7 @@ sealed class FlyoutForm : Form
         _list = new EntryList(_tips) { Dock = DockStyle.Fill };
 
         var hint = new Canvas { Dock = DockStyle.Bottom, Height = S(28) };
-        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy password     Shift+Enter  copy username     Esc  close",
+        hint.Painter = (g, c) => TextRenderer.DrawText(g, "Enter  copy     Ctrl+D  favorite     Right-click  more options",
             Theme.Ui(8.5f), c.ClientRectangle, Theme.SubText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
         var footer = new Canvas { Dock = DockStyle.Bottom, Height = S(64) };
@@ -165,7 +167,8 @@ sealed class FlyoutForm : Form
 
         _search.Box.TextChanged += (_, _) => ApplyFilter();
         _chips.SelectionChanged += ApplyFilter;
-        _list.EntryActivated += (entry, part) => Copy(entry, part == 1);
+        _list.EntryActivated += (entry, part) => { if (part == 3) ToggleFavorite(entry); else Copy(entry, part == 1); };
+        _list.EntryMenu += ShowEntryMenu;
     }
 
     void PaintHeader(Graphics g, Canvas c)
@@ -194,7 +197,9 @@ sealed class FlyoutForm : Form
         _header.Invalidate();
     }
 
-    void ApplyFilter()
+    void ApplyFilter() => ApplyFilter(null);
+
+    void ApplyFilter(Entry? keep)
     {
         string q = _search.Box.Text.Trim();
         string? cat = _chips.SelectedCategory;
@@ -207,7 +212,35 @@ sealed class FlyoutForm : Form
         bool empty = _vault.Entries.Count == 0;
         _list.EmptyTitle = empty ? "No passwords yet" : "No matches";
         _list.EmptyHint = empty ? "Click “Add password” below to save your first one." : "Try a different search or category.";
-        _list.SetEntries(items, groupHeaders: cat == null);
+        // First screen (no search, "All"): favorites are pinned in their own group at the top.
+        _list.SetEntries(items, groupHeaders: cat == null, favoritesFirst: q.Length == 0, keep: keep);
+    }
+
+    void ToggleFavorite(Entry entry)
+    {
+        entry.Favorite = !entry.Favorite;
+        try { _vault.Save(); }
+        catch (Exception ex)
+        {
+            entry.Favorite = !entry.Favorite;
+            MessageBox.Show(this, "Could not save the vault:\n" + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        ApplyFilter(entry);
+    }
+
+    void ShowEntryMenu(Entry entry, Point at)
+    {
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Copy password", null, (_, _) => Copy(entry, false));
+        if (!string.IsNullOrEmpty(entry.Username))
+            menu.Items.Add("Copy username", null, (_, _) => Copy(entry, true));
+        menu.Items.Add("Show password…", null, (_, _) => { ResultEntry = entry; Finish(Outcome.Reveal); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(entry.Favorite ? "Remove from favorites" : "Add to favorites", null, (_, _) => ToggleFavorite(entry));
+        menu.Items.Add("Edit…", null, (_, _) => { ResultEntry = entry; Finish(Outcome.Edit); });
+        Theme.StyleMenu(menu);
+        menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
+        menu.Show(_list, at);
     }
 
     void Copy(Entry entry, bool username)
@@ -389,6 +422,7 @@ sealed class FlyoutForm : Form
             case Keys.PageDown: _list.Page(1); break;
             case Keys.PageUp: _list.Page(-1); break;
             case Keys.Enter when _list.SelectedEntry is { } entry: Copy(entry, e.Shift); break;
+            case Keys.D when e.Control && _list.SelectedEntry is { } entry: ToggleFavorite(entry); break;
             case Keys.Left when e.Control: _chips.Step(-1); break;
             case Keys.Right when e.Control: _chips.Step(1); break;
             default: handled = false; break;

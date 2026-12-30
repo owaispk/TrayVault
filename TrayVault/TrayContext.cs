@@ -78,11 +78,13 @@ sealed class TrayContext : ApplicationContext
         if (!_vault.Exists && !EnsureUnlocked()) return;   // first run: create the master password
 
         FlyoutForm.Outcome outcome;
+        Entry? target;
         using (var flyout = new FlyoutForm(_vault, ClipboardClearSeconds))
         {
             flyout.Unlocked += UpdateTrayText;
             Dialogs.Run(flyout);
             outcome = flyout.Result;
+            target = flyout.ResultEntry;
         }
         _flyoutClosedAt = DateTime.UtcNow;
         UpdateTrayText();
@@ -95,6 +97,10 @@ sealed class TrayContext : ApplicationContext
             case FlyoutForm.Outcome.ChangeMaster: ChangeMaster(); break;
             case FlyoutForm.Outcome.Lock: Lock(); Notify("TrayVault is locked.", ToolTipIcon.Info); break;
             case FlyoutForm.Outcome.Exit: ExitApp(); break;
+            case FlyoutForm.Outcome.Reveal when target != null && _vault.IsUnlocked: Dialogs.RevealPassword(_vault, target); break;
+            case FlyoutForm.Outcome.Edit when target != null && _vault.IsUnlocked:
+                if (Dialogs.EditEntry(target, _vault.Entries, out _)) _vault.Save();
+                break;
         }
     }
 

@@ -74,7 +74,24 @@ sealed class ManageForm : Form
 
         _search.Box.TextChanged += (_, _) => ApplyFilter();
         _chips.SelectionChanged += ApplyFilter;
-        _list.EntryActivated += (entry, part) => { if (part == 2) Delete(entry); else Edit(entry); };
+        _list.EntryActivated += (entry, part) =>
+        {
+            if (part == 2) Delete(entry);
+            else if (part == 3) ToggleFavorite(entry);
+            else Edit(entry);
+        };
+        _list.EntryMenu += (entry, at) =>
+        {
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Edit…", null, (_, _) => Edit(entry));
+            menu.Items.Add("Show password…", null, (_, _) => Dialogs.RevealPassword(_vault, entry));
+            menu.Items.Add(entry.Favorite ? "Remove from favorites" : "Add to favorites", null, (_, _) => ToggleFavorite(entry));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Delete…", null, (_, _) => Delete(entry));
+            Theme.StyleMenu(menu);
+            menu.Closed += (_, _) => BeginInvoke(menu.Dispose);
+            menu.Show(_list, at);
+        };
 
         RefreshData();
     }
@@ -122,7 +139,9 @@ sealed class ManageForm : Form
         _header.Invalidate();
     }
 
-    void ApplyFilter()
+    void ApplyFilter() => ApplyFilter(null);
+
+    void ApplyFilter(Entry? keep)
     {
         string q = _search.Box.Text.Trim();
         string? cat = _chips.SelectedCategory;
@@ -133,7 +152,7 @@ sealed class ManageForm : Form
         bool empty = _vault.Entries.Count == 0;
         _list.EmptyTitle = empty ? "No passwords yet" : "No matches";
         _list.EmptyHint = empty ? "Click “Add password” to save your first one." : "Try a different search or category.";
-        _list.SetEntries(items, groupHeaders: cat == null);
+        _list.SetEntries(items, groupHeaders: cat == null, keep: keep);
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
@@ -149,6 +168,7 @@ sealed class ManageForm : Form
             case Keys.PageUp: _list.Page(-1); break;
             case Keys.Enter when _list.SelectedEntry is { } entry: Edit(entry); break;
             case Keys.Delete when _search.Box.TextLength == 0 && _list.SelectedEntry is { } entry: Delete(entry); break;
+            case Keys.D when e.Control && _list.SelectedEntry is { } entry: ToggleFavorite(entry); break;
             case Keys.Left when e.Control: _chips.Step(-1); break;
             case Keys.Right when e.Control: _chips.Step(1); break;
             default: handled = false; break;
@@ -166,6 +186,18 @@ sealed class ManageForm : Form
     void Edit(Entry entry)
     {
         if (Dialogs.EditEntry(entry, _vault.Entries, out _)) SaveAndRefresh();
+    }
+
+    void ToggleFavorite(Entry entry)
+    {
+        entry.Favorite = !entry.Favorite;
+        try { _vault.Save(); }
+        catch (Exception ex)
+        {
+            entry.Favorite = !entry.Favorite;
+            MessageBox.Show(this, "Could not save the vault:\n" + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        ApplyFilter(entry);
     }
 
     void Delete(Entry entry)

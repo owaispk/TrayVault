@@ -6,7 +6,12 @@ A local-only, encrypted password tray app for Windows.
 - **Ctrl+Alt+P** or **left-click the lock icon** in the tray: a Windows 11-style panel slides up from the taskbar. If locked, type your master password right there. Type to search, **Enter** copies the password, **Shift+Enter** copies the username, **Esc** closes. Hovering a row shows buttons to copy the username or password.
 - It follows your Windows light/dark mode and accent colour.
 - **Right-click the icon** to add, manage (edit/delete), import from CSV, change the master password, lock, turn "Start with Windows" on or off, or exit.
-- Passwords are never shown on screen.
+- Passwords are hidden by default. To see one, right-click it and choose **Show password…**. You type your master password again, and the password is shown for 30 seconds.
+
+## Favorites
+- Click the ☆ star on a row (or press **Ctrl+D**) to make it a favorite. You can also tick **Favorite** in the add/edit dialog.
+- Favorites are pinned in a ⭐ **Favorites** group at the top of the tray panel, so they're the first thing you see.
+- Right-click any row for more options: copy, show password, add or remove favorite, edit.
 
 ## Categories
 - Preset categories: Remote Desktop, Email, Files & Documents, Websites, Banking, Work, Personal, Other. To create your own, type a new name in the Category box when adding or editing an entry.

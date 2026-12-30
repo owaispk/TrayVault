@@ -125,6 +125,70 @@ static class Dialogs
         return Run(f) == DialogResult.OK ? pw.Text : null;
     }
 
+    const int RevealSeconds = 30;
+
+    /// <summary>
+    /// Shows one password in plain text, only after the master password is typed again.
+    /// The window closes itself after <see cref="RevealSeconds"/> seconds.
+    /// </summary>
+    public static void RevealPassword(Vault vault, Entry entry)
+    {
+        var master = AskPassword("Show password",
+            $"Type your master password to show the password for \"{entry.Name}\".");
+        if (master == null) return;
+
+        bool ok;
+        Cursor.Current = Cursors.WaitCursor;
+        try { ok = vault.VerifyMaster(master); }
+        catch (Exception ex)
+        {
+            MessageBox.Show("Could not check the master password:\n" + ex.Message, "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+        finally { master = null; Cursor.Current = Cursors.Default; }
+
+        if (!ok)
+        {
+            MessageBox.Show("That master password is not correct.", "TrayVault", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+
+        using var f = new FieldForm("Show password", entry.Name);
+        if (!string.IsNullOrEmpty(entry.Username))
+        {
+            var user = f.AddText("Username:", entry.Username);
+            user.ReadOnly = true;
+        }
+        var pw = f.AddText("Password:", entry.Password);
+        pw.ReadOnly = true;
+        pw.Font = new Font("Consolas", 12f);
+        pw.MinimumSize = new Size(320, 0);
+        var note = f.AddNote("", gray: true);
+
+        var copy = new Button { Text = "Copy password", AutoSize = true, MinimumSize = new Size(110, 0) };
+        var close = new Button { Text = "Close", AutoSize = true, MinimumSize = new Size(88, 0), DialogResult = DialogResult.Cancel };
+        copy.Click += (_, _) =>
+        {
+            try { SecureClipboard.Copy(entry.Password, 20); copy.Text = "Copied ✓"; }
+            catch (Exception ex) { MessageBox.Show(f, "Couldn't copy: " + ex.Message, "TrayVault"); }
+        };
+        var panel = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 12, 0, 0) };
+        panel.Controls.Add(close);
+        panel.Controls.Add(copy);
+        f.AddSpanning(panel);
+        f.CancelButton = close;
+        f.AcceptButton = close;
+
+        int left = RevealSeconds;
+        void UpdateNote() => note.Text = $"This window hides the password and closes in {left} s.";
+        UpdateNote();
+        using var timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        timer.Tick += (_, _) => { if (--left <= 0) f.Close(); else UpdateNote(); };
+        f.Shown += (_, _) => { pw.SelectionLength = 0; close.Focus(); timer.Start(); };
+        f.FormClosed += (_, _) => { timer.Stop(); pw.Clear(); };
+        Run(f);
+    }
+
     public static string? NewMasterPassword(string title, string message)
     {
         using var f = new FieldForm(title, message);
@@ -167,6 +231,9 @@ static class Dialogs
         };
         f.AddRow("", gen);
 
+        var fav = new CheckBox { Text = "Favorite — pin it at the top of the tray panel", Checked = result.Favorite, AutoSize = true, Margin = new Padding(3, 8, 3, 3) };
+        f.AddRow("", fav);
+
         f.Validator = () =>
             name.Text.Trim().Length == 0 ? "Please enter a name." :
             isNew && pw.Text.Length == 0 ? "Please enter the password." : null;
@@ -180,6 +247,7 @@ static class Dialogs
         result.Category = cat.Length == 0 ? Categories.Default :
             Categories.All(allEntries).FirstOrDefault(c => string.Equals(c, cat, StringComparison.CurrentCultureIgnoreCase)) ?? cat;
         result.Username = user.Text.Trim();
+        result.Favorite = fav.Checked;
         if (pw.Text.Length > 0) result.Password = pw.Text;
         result.Updated = DateTime.UtcNow;
         pw.Clear();

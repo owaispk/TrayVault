@@ -22,7 +22,7 @@ static class SelfTest
 
             var v = new Vault(path);
             v.Create(master);
-            v.Entries.Add(new Entry { Name = "Office mail", Category = "Work", Username = "me@work", Password = secret });
+            v.Entries.Add(new Entry { Name = "Office mail", Category = "Work", Username = "me@work", Password = secret, Favorite = true });
             v.Save();
             Check("vault file created", File.Exists(path));
             Check("backup kept on save", File.Exists(path + ".bak"));
@@ -38,6 +38,7 @@ static class SelfTest
             Check("right master accepted", v2.TryUnlock(master));
             Check("entry round-trips", v2.Entries.Count == 1 && v2.Entries[0].Password == secret
                                        && v2.Entries[0].Category == "Work" && v2.Entries[0].Username == "me@work");
+            Check("favorite flag round-trips", v2.Entries[0].Favorite);
 
             v2.ChangeMaster("a brand new master passphrase");
             var v3 = new Vault(path);
@@ -98,9 +99,9 @@ static class SelfTest
         var v = new Vault(path);
         v.Create("sample master passphrase");
         v.Entries.AddRange([
-            new Entry { Name = "Office PC", Category = "Remote Desktop", Username = @"CORP\owner" },
+            new Entry { Name = "Office PC", Category = "Remote Desktop", Username = @"CORP\owner", Favorite = true },
             new Entry { Name = "Build server", Category = "Remote Desktop", Username = "admin" },
-            new Entry { Name = "Work mail", Category = "Email", Username = "me@work.example" },
+            new Entry { Name = "Work mail", Category = "Email", Username = "me@work.example", Favorite = true },
             new Entry { Name = "Gmail", Category = "Email", Username = "me@gmail.example" },
             new Entry { Name = "Salary sheet.xlsx", Category = "Files & Documents" },
             new Entry { Name = "Bank app", Category = "Banking", Username = "12345" },

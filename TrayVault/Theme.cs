@@ -26,7 +26,9 @@ static class Theme
 
     // Glyphs (Segoe Fluent Icons / MDL2 Assets)
     public const string GSearch = "\uE721", GLock = "\uE72E", GKey = "\uE8D7", GPerson = "\uE77B", GMore = "\uE712",
-        GAdd = "\uE710", GCheck = "\uE73E", GShield = "\uEA18", GList = "\uE8FD", GCopy = "\uE8C8";
+        GAdd = "\uE710", GCheck = "\uE73E", GShield = "\uEA18", GList = "\uE8FD", GCopy = "\uE8C8",
+        GStar = "\uE734", GStarFilled = "\uE735";
+    public static Color Gold => Dark ? Color.FromArgb(0xFF, 0xD3, 0x4D) : Color.FromArgb(0xE0, 0x9B, 0x00);
 
     public static Font Ui(float pt) => Get(TextFamily, pt, FontStyle.Regular);
     public static Font Semibold(float pt) => Get(SemiboldFamily, pt, FontStyle.Regular);

@@ -12,6 +12,7 @@ public sealed class Entry
     public string Category { get; set; } = Categories.Default;
     public string Username { get; set; } = "";
     public string Password { get; set; } = "";
+    public bool Favorite { get; set; }
     public DateTime Updated { get; set; } = DateTime.UtcNow;
 }
 

@@ -309,7 +309,7 @@ sealed class ChipBar : FlatControl
 sealed class EntryList : FlatControl
 {
     abstract record Row;
-    sealed record HeaderRow(string Category, int Count) : Row;
+    sealed record HeaderRow(string Category, int Count, bool Favorites = false) : Row;
     sealed record ItemRow(Entry Entry) : Row;
 
     readonly List<Row> _rows = new();
@@ -326,7 +326,8 @@ sealed class EntryList : FlatControl
     public string EmptyTitle = "No passwords yet";
     public string EmptyHint = "";
     public bool ManageMode;   // row buttons become Edit / Delete instead of copy username / password
-    public event Action<Entry, int>? EntryActivated; // part: 0 = row, 1 = left button, 2 = right button
+    public event Action<Entry, int>? EntryActivated; // part: 0 = row, 1 = left button, 2 = right button, 3 = star
+    public event Action<Entry, Point>? EntryMenu;     // right-click on a row (point is in client coordinates)
 
     int HeaderH => S(34);
     int ItemH => S(60);
@@ -352,10 +353,22 @@ sealed class EntryList : FlatControl
 
     public Entry? SelectedEntry => _selected >= 0 && _selected < _rows.Count && _rows[_selected] is ItemRow r ? r.Entry : null;
 
-    public void SetEntries(IEnumerable<Entry> entries, bool groupHeaders)
+    /// <param name="favoritesFirst">Put starred entries in a "Favorites" group at the top (and not again below).</param>
+    /// <param name="keep">Keep this entry selected (and scroll position) instead of jumping back to the top.</param>
+    public void SetEntries(IEnumerable<Entry> entries, bool groupHeaders, bool favoritesFirst = false, Entry? keep = null)
     {
         _rows.Clear();
         var list = entries.ToList();
+        if (groupHeaders && favoritesFirst)
+        {
+            var favs = list.Where(e => e.Favorite).OrderBy(e => e.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+            if (favs.Count > 0)
+            {
+                _rows.Add(new HeaderRow("Favorites", favs.Count, true));
+                foreach (var e in favs) _rows.Add(new ItemRow(e));
+                list = list.Where(e => !e.Favorite).ToList();
+            }
+        }
         if (groupHeaders)
         {
             foreach (var g in list.GroupBy(e => e.Category, StringComparer.CurrentCultureIgnoreCase))
@@ -369,9 +382,18 @@ sealed class EntryList : FlatControl
             foreach (var e in list) _rows.Add(new ItemRow(e));
         }
         Relayout();
-        _selected = NextItem(-1, 1);
-        _scroll = _target = 0;
+        int kept = keep == null ? -1 : _rows.FindIndex(r => r is ItemRow ir && ir.Entry == keep);
         _hover = -1;
+        if (kept >= 0)
+        {
+            _selected = kept;
+            EnsureVisible(kept);
+        }
+        else
+        {
+            _selected = NextItem(-1, 1);
+            _scroll = _target = 0;
+        }
         Invalidate();
     }
 
@@ -438,6 +460,7 @@ sealed class EntryList : FlatControl
     Rectangle ItemRect(int i) => new(S(8), _tops[i] - (int)_scroll + S(2), Width - S(18), ItemH - S(4));
     Rectangle UserButton(Rectangle r) => new(r.Right - S(82), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
     Rectangle PassButton(Rectangle r) => new(r.Right - S(44), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
+    Rectangle StarButton(Rectangle r) => new(r.Right - S(120), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -456,7 +479,13 @@ sealed class EntryList : FlatControl
             if (_rows[i] is HeaderRow header)
             {
                 var hr = new Rectangle(S(18), top + S(8), Width - S(40), HeaderH - S(8));
-                TextRenderer.DrawText(g, header.Category, Theme.Semibold(9.5f), hr, Theme.Text, LeftText);
+                if (header.Favorites)
+                {
+                    Theme.Glyph(g, Theme.GStarFilled, 9f, new Rectangle(hr.X - S(2), hr.Y, S(18), hr.Height), Theme.Gold);
+                    TextRenderer.DrawText(g, header.Category, Theme.Semibold(9.5f), new Rectangle(hr.X + S(20), hr.Y, hr.Width - S(20), hr.Height), Theme.Text, LeftText);
+                }
+                else
+                    TextRenderer.DrawText(g, header.Category, Theme.Semibold(9.5f), hr, Theme.Text, LeftText);
                 TextRenderer.DrawText(g, header.Count.ToString(), Theme.Ui(9), hr, Theme.SubText,
                     TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 continue;
@@ -480,7 +509,8 @@ sealed class EntryList : FlatControl
 
             bool showActions = sel || hov || _copied == entry;
             int tx = avatar.Right + S(12);
-            int right = showActions ? UserButton(r).X - S(6) : r.Right - S(12);
+            bool showStar = showActions || entry.Favorite;
+            int right = showStar ? StarButton(r).X - S(4) : r.Right - S(12);
             int tw = Math.Max(10, right - tx);
 
             if (string.IsNullOrEmpty(entry.Username))
@@ -502,7 +532,16 @@ sealed class EntryList : FlatControl
                 Theme.Glyph(g, Theme.GCheck, 9f, new Rectangle(pill.X + S(10), pill.Y, S(16), pill.Height), Theme.OnAccent);
                 TextRenderer.DrawText(g, text, Theme.Semibold(9), new Rectangle(pill.X + S(28), pill.Y, w - S(36), pill.Height), Theme.OnAccent, CenterText);
             }
-            else if (sel || hov)
+            if (showStar && _copied != entry)
+            {
+                var sb = StarButton(r);
+                bool hot = hov && _hoverPart == 3;
+                if (hot) Theme.FillRound(g, Theme.Blend(sel ? Theme.Selected : Theme.Hover, Theme.Text, 0.08f), new RectangleF(sb.X, sb.Y, sb.Width, sb.Height), S(5));
+                Theme.Glyph(g, entry.Favorite ? Theme.GStarFilled : Theme.GStar, 11f, sb,
+                    entry.Favorite ? Theme.Gold : hot ? Theme.Text : Theme.SubText);
+            }
+
+            if (_copied != entry && (sel || hov))
             {
                 if (ManageMode || !string.IsNullOrEmpty(entry.Username))
                     PaintAction(g, UserButton(r), ManageMode ? "\uE70F" : Theme.GPerson, hov && _hoverPart == 1, sel);
@@ -551,7 +590,8 @@ sealed class EntryList : FlatControl
             var r = ItemRect(i);
             if (!r.Contains(p)) return (-1, 0);
             int part = (ManageMode || !string.IsNullOrEmpty(item.Entry.Username)) && UserButton(r).Contains(p) ? 1
-                     : PassButton(r).Contains(p) ? 2 : 0;
+                     : PassButton(r).Contains(p) ? 2
+                     : StarButton(r).Contains(p) ? 3 : 0;
             return (i, part);
         }
         return (-1, 0);
@@ -563,7 +603,9 @@ sealed class EntryList : FlatControl
     {
         var (row, part) = HitTest(e.Location);
         if (row != _hover || part != _hoverPart) { _hover = row; _hoverPart = part; Invalidate(); }
-        string? tip = row < 0 || part == 0 ? null : ManageMode ? (part == 1 ? "Edit" : "Delete") : (part == 1 ? "Copy username" : "Copy password");
+        string? tip = row < 0 || part == 0 ? null
+            : part == 3 ? (_rows[row] is ItemRow { Entry.Favorite: true } ? "Remove from favorites" : "Add to favorites") + " (Ctrl+D)"
+            : ManageMode ? (part == 1 ? "Edit" : "Delete") : (part == 1 ? "Copy username" : "Copy password");
         if (tip != _tipText) { _tipText = tip; _tips.SetToolTip(this, tip); }
         base.OnMouseMove(e);
     }
@@ -581,12 +623,13 @@ sealed class EntryList : FlatControl
     protected override void OnMouseClick(MouseEventArgs e)
     {
         base.OnMouseClick(e);
-        if (e.Button != MouseButtons.Left) return;
+        if (e.Button is not (MouseButtons.Left or MouseButtons.Right)) return;
         var (row, part) = HitTest(e.Location);
         if (row < 0 || _rows[row] is not ItemRow item) return;
         _selected = row;
         Invalidate();
-        EntryActivated?.Invoke(item.Entry, part);
+        if (e.Button == MouseButtons.Right) EntryMenu?.Invoke(item.Entry, e.Location);
+        else EntryActivated?.Invoke(item.Entry, part);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
