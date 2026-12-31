@@ -35,14 +35,15 @@ sealed class FlyoutForm : Form
     // locked / first-run view
     readonly Canvas _lockedView = new() { Dock = DockStyle.Fill };
     InputBox _password = null!, _confirm = null!;
-    PillButton _unlockButton = null!, _helloButton = null!;
+    PillButton _unlockButton = null!, _helloButton = null!, _restoreButton = null!;
     const string GHello = "\uE928";   // fingerprint
+    const string GSave = "\uE74E", GRestore = "\uE81C", GFolder = "\uE8B7", GFile = "\uE8E5";
     string _lockError = "";
     int _failures;
     bool _working;   // a slow (PBKDF2) operation is running
 
     // pages
-    Page _editPage = null!, _revealPage = null!, _settingsPage = null!, _changePage = null!, _importPage = null!, _renamePage = null!, _helloPage = null!;
+    Page _editPage = null!, _revealPage = null!, _settingsPage = null!, _changePage = null!, _importPage = null!, _renamePage = null!, _helloPage = null!, _backupPage = null!, _restorePage = null!;
 
     // animation
     readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 8 };
@@ -84,9 +85,11 @@ sealed class FlyoutForm : Form
         BuildImportPage();
         BuildRenamePage();
         BuildHelloPage();
+        BuildBackupPage();
+        BuildRestorePage();
 
         Controls.Add(_toast);
-        foreach (var v in new Control[] { _listView, _lockedView, _editPage, _revealPage, _settingsPage, _changePage, _importPage, _renamePage, _helloPage })
+        foreach (var v in new Control[] { _listView, _lockedView, _editPage, _revealPage, _settingsPage, _changePage, _importPage, _renamePage, _helloPage, _backupPage, _restorePage })
         {
             _views.Add(v);
             Controls.Add(v);
@@ -176,6 +179,7 @@ sealed class FlyoutForm : Form
         _changeNew.Box.Clear();
         _changeConfirm.Box.Clear();
         _helloMaster.Box.Clear();
+        _restoreMaster.Box.Clear();
         _importArea.Box.Clear();
         DisarmDelete();
     }
@@ -377,6 +381,9 @@ sealed class FlyoutForm : Form
         _helloButton = new PillButton("Unlock with Windows Hello", primary: false, GHello);
         _helloButton.Click += (_, _) => UnlockWithHello(auto: false);
         _lockedView.Controls.Add(_helloButton);
+        _restoreButton = new PillButton("Restore from a backup", primary: false, GRestore);
+        _restoreButton.Click += (_, _) => OpenRestore();
+        _lockedView.Controls.Add(_restoreButton);
         var exit = new IconButton("\uE7E8", "Exit TrayVault", _tips) { Size = new Size(S(36), S(36)) };
         exit.Click += (_, _) => { ExitRequested = true; Dismiss(); };
         _lockedView.Controls.Add(_password);
@@ -391,7 +398,7 @@ sealed class FlyoutForm : Form
     int LockedWidth => Math.Min(S(360), _lockedView.Width - S(72));
     int ButtonY => Setup ? S(350) : S(280);
     bool HelloOnLock => !Setup && _vault.HelloEnabled;
-    int ErrorY => ButtonY + S(HelloOnLock ? 102 : 52);
+    int ErrorY => ButtonY + S(HelloOnLock || Setup ? 102 : 52);
 
     void LayoutLocked()
     {
@@ -402,6 +409,8 @@ sealed class FlyoutForm : Form
         _unlockButton.SetBounds(x, top + ButtonY, w, S(40));
         _helloButton.Visible = HelloOnLock;
         _helloButton.SetBounds(x, top + ButtonY + S(50), w, S(40));
+        _restoreButton.Visible = Setup;
+        _restoreButton.SetBounds(x, top + ButtonY + S(50), w, S(40));
     }
 
     void PaintLocked(Graphics g, Canvas c)
@@ -874,6 +883,7 @@ sealed class FlyoutForm : Form
     // =====================================================================
 
     ToggleSwitch _startup = null!, _helloToggle = null!;
+    SettingRow _backupRow = null!;
     bool _syncingStartup;
 
     void SetToggle(ToggleSwitch t, bool on)
@@ -911,6 +921,10 @@ sealed class FlyoutForm : Form
         AddRow(p, "\uE8B5", "Import passwords", "Paste lines from a text file, notes or a browser CSV export", OpenImport, 6);
         AddRow(p, "\uE8AC", "Rename a category", "Rename a category, or merge two categories into one", OpenRename, 8);
 
+        p.AddLabel("Backup", gap: 20);
+        _backupRow = AddRow(p, GSave, "Back up vault", LastBackupText(), OpenBackup, 6);
+        AddRow(p, GRestore, "Restore from backup", "Bring back your passwords from a backup file", OpenRestore, 8);
+
         p.AddLabel("General", gap: 20);
         _startup = new ToggleSwitch("Start with Windows", false) { Description = "Put TrayVault in the tray when you sign in" };
         p.Add(_startup, 4, _startup.Measure);
@@ -947,6 +961,7 @@ sealed class FlyoutForm : Form
         try { _startup.Checked = Startup.IsEnabled(); } catch { }
         _helloToggle.Checked = _vault.HelloEnabled;
         _syncingStartup = false;
+        _backupRow.Description = LastBackupText();
         Show(_settingsPage);
     }
 
@@ -1094,6 +1109,198 @@ sealed class FlyoutForm : Form
         if (error != null) { _helloMaster.Box.SelectAll(); ShowMessage(error, Toast.Kind.Error); return; }
         OpenSettings();
         ShowMessage("Windows Hello unlock is on. Next time, just use your fingerprint or face.", Toast.Kind.Success);
+    }
+
+    // =====================================================================
+    // Backup page
+    // =====================================================================
+
+    InputBox _backupFolder = null!;
+    ChoiceChips _backupChips = null!;
+    readonly Dictionary<string, string> _backupPlaces = new();
+    TextBlock _backupLast = null!;
+
+    static string LastBackupText() =>
+        DateTime.TryParse(AppSettings.Get("LastBackup"), null, System.Globalization.DateTimeStyles.RoundtripKind, out var t)
+            ? $"Last backup: {t:d MMM yyyy, HH:mm}"
+            : "No backup yet — save an encrypted copy to a USB drive or another disk";
+
+    void BuildBackupPage()
+    {
+        var p = _backupPage = new Page("Back up vault", "Settings", _tips, OpenSettings);
+        p.AddText("Saves an encrypted copy of all your passwords. It opens on any PC, but only with the master password " +
+                  "you have now — so keep it somewhere safe away from this PC, like a USB drive or another disk.", 10f, gap: 4);
+        p.AddLabel("Save to folder");
+        _backupFolder = p.AddInput(GFolder, @"For example E:\TrayVault Backups");
+        _backupChips = new ChoiceChips();
+        p.Add(_backupChips, 10, _backupChips.Measure);
+        _backupChips.Picked += label => { if (_backupPlaces.TryGetValue(label, out var f)) _backupFolder.Box.Text = f; };
+        _backupFolder.Box.TextChanged += (_, _) =>
+            _backupChips.Selected = _backupPlaces.FirstOrDefault(kv => string.Equals(kv.Value, _backupFolder.Box.Text.Trim(), StringComparison.OrdinalIgnoreCase)).Key;
+        p.AddText("Plug in a USB drive and it shows up here the next time you open this page.", 9f, sub: true, gap: 4);
+        _backupLast = p.AddText("", 9f, sub: true, gap: 14);
+        p.AddText("Cloud folders such as OneDrive can't be used — TrayVault keeps your passwords off the cloud. " +
+                  "If you change your master password later, make a new backup: an older backup still opens only with the old password.",
+                  9f, sub: true, gap: 6);
+        var go = Button("Back up now", true, 150, GSave);
+        var cancel = Button("Cancel", false, 100);
+        go.Click += (_, _) => DoBackup();
+        cancel.Click += (_, _) => OpenSettings();
+        p.SetButtons(null, go, cancel);
+        p.DefaultAction = DoBackup;
+    }
+
+    void OpenBackup()
+    {
+        ClearSecrets();
+        _backupPlaces.Clear();
+        foreach (var (label, folder) in BackupPlaces.Suggestions()) _backupPlaces.TryAdd(label, folder);
+        _backupChips.SetItems(_backupPlaces.Keys);
+        string? saved = AppSettings.Get("BackupFolder");
+        _backupFolder.Box.Text = saved ?? _backupPlaces.Values.FirstOrDefault() ?? "";
+        _backupChips.Selected = _backupPlaces.FirstOrDefault(kv => string.Equals(kv.Value, _backupFolder.Box.Text, StringComparison.OrdinalIgnoreCase)).Key;
+        _backupLast.Text = LastBackupText() + (AppSettings.Get("LastBackupFile") is { } last ? "\n" + last : "");
+        _backupPage.Relayout();
+        Show(_backupPage, _backupFolder.Box);
+    }
+
+    void DoBackup()
+    {
+        string folder = _backupFolder.Box.Text.Trim().Trim('"');
+        if (folder.Length == 0) { ShowMessage("Choose a folder for the backup.", Toast.Kind.Error); return; }
+        if (!Path.IsPathFullyQualified(folder)) { ShowMessage(@"Type a full folder path, for example E:\TrayVault Backups.", Toast.Kind.Error); return; }
+        if (BackupPlaces.CloudName(folder) is { } cloud)
+        { ShowMessage($"That folder syncs to {cloud}. Choose a USB drive or a local disk instead.", Toast.Kind.Error); return; }
+        string? root = Path.GetPathRoot(folder);
+        if (root == null || !Directory.Exists(root)) { ShowMessage($"Drive {root?.TrimEnd('\\')} isn't connected.", Toast.Kind.Error); return; }
+
+        string path;
+        try { path = _vault.WriteBackup(folder); }
+        catch (Exception ex) { ShowMessage("Couldn't save the backup: " + ex.Message, Toast.Kind.Error); return; }
+
+        AppSettings.Set("BackupFolder", folder);
+        AppSettings.Set("LastBackup", DateTime.Now.ToString("o"));
+        AppSettings.Set("LastBackupFile", path);
+        bool sameDisk = BackupPlaces.SameDisk(folder, _vault.FilePath);
+        OpenSettings();
+        ShowMessage($"Backup saved: {path}" + (sameDisk ? "\nIt's on the same disk as TrayVault — a USB drive or another disk is safer." : ""),
+                    sameDisk ? Toast.Kind.Info : Toast.Kind.Success);
+    }
+
+    // =====================================================================
+    // Restore page (from Settings, or from the first-run screen on a new PC)
+    // =====================================================================
+
+    InputBox _restoreFile = null!, _restoreMaster = null!;
+    ChoiceChips _restoreChips = null!;
+    readonly Dictionary<string, string> _restoreFound = new();
+    TextBlock _restoreIntro = null!;
+    PillButton _restoreGo = null!;
+    bool _restoreArmed;
+
+    void BuildRestorePage()
+    {
+        var p = _restorePage = new Page("Restore from backup", "Settings", _tips, () => { if (_vault.IsUnlocked) OpenSettings(); else ShowLocked(); });
+        _restoreIntro = p.AddText("", 10f, gap: 4);
+        p.AddLabel("Backup file");
+        _restoreFile = p.AddInput(GFile, @"For example E:\TrayVault Backups\TrayVault-backup-2026-12-31-1530.tvbackup");
+        _restoreChips = new ChoiceChips();
+        p.Add(_restoreChips, 10, _restoreChips.Measure);
+        _restoreChips.Picked += label => { if (_restoreFound.TryGetValue(label, out var f)) _restoreFile.Box.Text = f; };
+        _restoreFile.Box.TextChanged += (_, _) =>
+        {
+            _restoreChips.Selected = _restoreFound.FirstOrDefault(kv => string.Equals(kv.Value, _restoreFile.Box.Text.Trim(), StringComparison.OrdinalIgnoreCase)).Key;
+            DisarmRestore();
+        };
+        p.AddLabel("Master password of the backup");
+        _restoreMaster = p.AddInput(Theme.GKey, "The master password you had when the backup was made", secret: true);
+        p.AddText("Backups are found automatically in “TrayVault Backups” on USB drives, other disks and Documents. " +
+                  "For a backup somewhere else, type or paste the full path of the .tvbackup file.", 9f, sub: true, gap: 14);
+        _restoreGo = Button("Restore", true, 130, GRestore);
+        var cancel = Button("Cancel", false, 100);
+        _restoreGo.Click += (_, _) => DoRestore();
+        cancel.Click += (_, _) => _restorePage.Back?.Invoke();
+        p.SetButtons(null, _restoreGo, cancel);
+        p.DefaultAction = DoRestore;
+    }
+
+    void DisarmRestore()
+    {
+        _restoreArmed = false;
+        _restoreGo.Danger = false;
+        _restoreGo.Text = "Restore";
+    }
+
+    void OpenRestore()
+    {
+        ClearSecrets();
+        bool unlocked = _vault.IsUnlocked;
+        _restorePage.Subtitle = unlocked ? "Settings" : "TrayVault";
+        _restoreIntro.Text = unlocked
+            ? "Replaces the passwords in TrayVault with the ones in a backup. Your master password stays the same. " +
+              "A copy of your current vault is kept as vault.before-restore.dat."
+            : "Bring back your passwords from a backup — for example on a new PC. " +
+              "Your master password becomes the one the backup was made with.";
+        var folders = BackupPlaces.Suggestions().Select(s => s.Folder).ToList();
+        if (AppSettings.Get("BackupFolder") is { } saved) folders.Insert(0, saved);
+        _restoreFound.Clear();
+        foreach (var f in BackupPlaces.Find(folders))
+        {
+            string label = $"{f.LastWriteTime:d MMM yyyy, HH:mm} · {Path.GetPathRoot(f.FullName)?.TrimEnd('\\')}";
+            for (int i = 2; _restoreFound.ContainsKey(label); i++) label = $"{f.LastWriteTime:d MMM yyyy, HH:mm} ({i}) · {Path.GetPathRoot(f.FullName)?.TrimEnd('\\')}";
+            _restoreFound[label] = f.FullName;
+        }
+        _restoreChips.SetItems(_restoreFound.Keys);
+        _restoreFile.Box.Text = _restoreFound.Values.FirstOrDefault() ?? "";
+        DisarmRestore();
+        _restorePage.Relayout();
+        Show(_restorePage, _restoreFile.Box.Text.Length > 0 ? _restoreMaster.Box : _restoreFile.Box);
+    }
+
+    async void DoRestore()
+    {
+        if (_working) return;
+        string file = _restoreFile.Box.Text.Trim().Trim('"'), pw = _restoreMaster.Box.Text;
+        if (file.Length == 0) { ShowMessage("Choose the backup file to restore.", Toast.Kind.Error); return; }
+        if (!File.Exists(file)) { ShowMessage("That backup file wasn't found. Check the path, or connect the drive.", Toast.Kind.Error); return; }
+        if (pw.Length == 0) { ShowMessage("Type the master password the backup was made with.", Toast.Kind.Error); return; }
+        bool unlocked = _vault.IsUnlocked;
+        if (unlocked && !_restoreArmed)
+        {
+            _restoreArmed = true;
+            _restoreGo.Danger = true;
+            _restoreGo.Text = "Replace all";
+            ShowMessage($"This replaces all {_vault.Entries.Count} passwords in TrayVault with the ones in the backup. Click “Replace all” to continue.", Toast.Kind.Info);
+            return;
+        }
+
+        _working = true;
+        _restoreGo.Enabled = false;
+        _restoreGo.Text = "Restoring…";
+        string? error = null;
+        int count = 0;
+        try
+        {
+            var backup = await Task.Run(() => Vault.OpenBackup(file, pw));
+            if (backup == null) error = "That isn't the master password this backup was made with.";
+            else
+            {
+                count = backup.Entries.Count;
+                if (unlocked) _vault.RestoreEntries(backup);
+                else if (!await Task.Run(() => _vault.CreateFromBackup(backup, pw))) error = "The restored vault couldn't be opened.";
+            }
+        }
+        catch (Exception ex) { error = "Couldn't restore: " + ex.Message; }
+        _working = false;
+        if (IsDisposed) return;
+        _restoreGo.Enabled = true;
+        DisarmRestore();
+        if (error != null) { _restoreMaster.Box.SelectAll(); _restoreMaster.Box.Focus(); ShowMessage(error, Toast.Kind.Error); return; }
+        if (!unlocked) VaultStateChanged?.Invoke();
+        ShowList();
+        ShowMessage(unlocked
+            ? $"Restored {count} passwords from the backup. Your master password hasn't changed."
+            : $"Restored {count} passwords. Your master password is the one the backup was made with.", Toast.Kind.Success);
     }
 
     // =====================================================================
@@ -1352,6 +1559,8 @@ sealed class FlyoutForm : Form
             case "import": OpenImport(); break;
             case "rename": OpenRename(); break;
             case "hello": OpenHello(); break;
+            case "backup": OpenBackup(); break;
+            case "restore": OpenRestore(); break;
             case "toast": ShowList(); ShowMessage("“Office PC” saved.", Toast.Kind.Success); break;
         }
     }

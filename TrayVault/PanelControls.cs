@@ -204,7 +204,8 @@ sealed class TextArea : FlatControl
 sealed class SettingRow : FlatControl
 {
     readonly string _glyph;
-    readonly string _description;
+    string _description;
+    public string Description { get => _description; set { _description = value; Invalidate(); } }
     bool _hover, _down;
     public bool Danger;
 

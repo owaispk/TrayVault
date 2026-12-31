@@ -83,6 +83,40 @@ static class SelfTest
             h1.Lock(); h1b.Lock(); h2.Lock();
             Check("VerifyMaster after change", v3.VerifyMaster("another new master passphrase"));
 
+            // Backups: portable (no DPAPI), master-password protected, restorable
+            string bdir = Path.Combine(dir, "backups");
+            if (Directory.Exists(bdir)) Directory.Delete(bdir, true);
+            string bpath = v3.WriteBackup(bdir);
+            byte[] braw = File.ReadAllBytes(bpath);
+            Check("backup: file written", File.Exists(bpath) && bpath.EndsWith(Vault.BackupExtension));
+            Check("backup: password not in file", !Contains(braw, Encoding.UTF8.GetBytes(secret)) && !Contains(braw, Encoding.Unicode.GetBytes(secret)));
+            Check("backup: no DPAPI layer (portable)", braw.AsSpan(0, 5).SequenceEqual("TVBK1"u8));
+            Check("backup: second backup gets its own name", v3.WriteBackup(bdir) != bpath);
+            Check("backup: wrong password rejected", Vault.OpenBackup(bpath, "wrong password!!") == null);
+            var opened = Vault.OpenBackup(bpath, "another new master passphrase");
+            Check("backup: opens with master", opened != null && opened.Entries.Count == 1 && opened.Entries[0].Password == secret);
+            bool notBackup = false;
+            try { Vault.OpenBackup(path, "x"); } catch (InvalidDataException) { notBackup = true; }
+            Check("backup: vault file is not accepted as backup", notBackup);
+            string newPc = Path.Combine(dir, "newpc", "vault.dat");
+            if (Directory.Exists(Path.GetDirectoryName(newPc))) Directory.Delete(Path.GetDirectoryName(newPc)!, true);
+            var fresh = new Vault(newPc);
+            Check("restore: new PC vault from backup", fresh.CreateFromBackup(opened!, "another new master passphrase")
+                                                    && fresh.Entries.Count == 1 && fresh.Entries[0].Pin == "4821");
+            Check("restore: new vault reopens", new Vault(newPc).TryUnlock("another new master passphrase"));
+            fresh.Lock();
+            v3.Entries.Clear();
+            v3.Entries.Add(new Entry { Name = "temp" });
+            v3.Save();
+            v3.RestoreEntries(opened!);
+            var v4 = new Vault(path);
+            Check("restore: replaces entries, keeps master", v4.TryUnlock("another new master passphrase")
+                                                          && v4.Entries.Count == 1 && v4.Entries[0].Name == "Office mail");
+            Check("restore: keeps copy of previous vault", File.Exists(Path.Combine(dir, "vault.before-restore.dat")));
+            v4.Lock();
+            Check("cloud folder detected", BackupPlaces.CloudName(@"C:\Users\me\OneDrive - Contoso\x") == "OneDrive"
+                                           && BackupPlaces.CloudName(@"E:\TrayVault Backups") == null);
+
             v3.Lock();
             Check("lock clears entries", !v3.IsUnlocked && v3.Entries.Count == 0);
 
@@ -176,7 +210,7 @@ static class SelfTest
             Snap(new FlyoutForm(new Vault(path) { HelloDeleter = () => { } }, 20) { NoAnimation = true, NoAutoClose = true }, $"locked-hello-{suffix}.png");
             v.DisableHello();
             Snap(new FlyoutForm(new Vault(Path.Combine(dir, "does-not-exist.dat")), 20) { NoAnimation = true, NoAutoClose = true }, $"setup-{suffix}.png");
-            foreach (var page in new[] { "edit", "add", "reveal-ask", "reveal-shown", "settings", "change", "import", "rename", "hello", "toast" })
+            foreach (var page in new[] { "edit", "add", "reveal-ask", "reveal-shown", "settings", "change", "import", "rename", "hello", "backup", "restore", "toast" })
             {
                 var f = new FlyoutForm(v, 20) { NoAnimation = true, NoAutoClose = true };
                 f.Shown += (_, _) => f.ShowPageForScreens(page, v.Entries[0]);

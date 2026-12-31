@@ -115,6 +115,11 @@ public sealed class Vault
                 "This vault file can't be opened under this Windows account / PC, or it is damaged.\n" + FilePath);
         }
 
+        return ParseInner(blob);
+    }
+
+    static VaultFile ParseInner(byte[] blob)
+    {
         if (blob.Length < HeaderLength + 12 + 16 || !blob.AsSpan(0, Magic.Length).SequenceEqual(Magic))
             throw new InvalidDataException("The vault file is damaged or is not a TrayVault file.");
 
@@ -128,18 +133,24 @@ public sealed class Vault
     }
 
     /// <summary>Decrypts with the given key; on success the vault is unlocked and keeps the key.</summary>
-    bool TryOpen(VaultFile file, byte[] key)
+    static bool TryDecrypt(VaultFile file, byte[] key, out byte[] plain)
     {
-        byte[] plain = new byte[file.Cipher.Length];
+        plain = new byte[file.Cipher.Length];
         try
         {
             using var aes = new AesGcm(key, 16);
             aes.Decrypt(file.Nonce, file.Cipher, file.Tag, plain, file.Header);
+            return true;
         }
         catch (AuthenticationTagMismatchException)
         {
             return false;
         }
+    }
+
+    bool TryOpen(VaultFile file, byte[] key)
+    {
+        if (!TryDecrypt(file, key, out byte[] plain)) return false;
 
         try
         {
@@ -305,6 +316,24 @@ public sealed class Vault
 
     public void Save()
     {
+        byte[] outer = ProtectedData.Protect(BuildInner(), DpapiEntropy, DataProtectionScope.CurrentUser);
+        WriteVaultFile(outer);
+    }
+
+    void WriteVaultFile(byte[] outer)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        string tmp = FilePath + ".tmp";
+        File.WriteAllBytes(tmp, outer);
+        if (File.Exists(FilePath))
+            File.Replace(tmp, FilePath, FilePath + ".bak"); // keeps the previous version as a backup
+        else
+            File.Move(tmp, FilePath);
+    }
+
+    /// <summary>The master-password layer: header | nonce | tag | AES-GCM(entries).</summary>
+    byte[] BuildInner()
+    {
         EnsureUnlocked();
 
         byte[] plain = JsonSerializer.SerializeToUtf8Bytes(new VaultData { Entries = Entries });
@@ -326,16 +355,82 @@ public sealed class Vault
             CryptographicOperations.ZeroMemory(plain);
         }
 
-        byte[] inner = [.. header, .. nonce, .. tag, .. cipher];
-        byte[] outer = ProtectedData.Protect(inner, DpapiEntropy, DataProtectionScope.CurrentUser);
+        return [.. header, .. nonce, .. tag, .. cipher];
+    }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        string tmp = FilePath + ".tmp";
-        File.WriteAllBytes(tmp, outer);
-        if (File.Exists(FilePath))
-            File.Replace(tmp, FilePath, FilePath + ".bak"); // keeps the previous version as a backup
-        else
-            File.Move(tmp, FilePath);
+    // =====================================================================
+    // Backups
+    //
+    //   backup = "TVBK1" | inner        (no DPAPI layer, so it opens on any PC)
+    //
+    // The inner layer is the same AES-256-GCM / PBKDF2 (600k) encryption as the vault, so a backup is
+    // protected by the master password it was made with. Without that password the file is useless.
+    // =====================================================================
+
+    static readonly byte[] BackupMagic = "TVBK1"u8.ToArray();
+    public const string BackupExtension = ".tvbackup";
+
+    /// <summary>Writes an encrypted backup into the folder, checks it reads back, and returns its path.</summary>
+    public string WriteBackup(string folder)
+    {
+        byte[] data = [.. BackupMagic, .. BuildInner()];
+        Directory.CreateDirectory(folder);
+        string name = $"TrayVault-backup-{DateTime.Now:yyyy-MM-dd-HHmm}";
+        string path = Path.Combine(folder, name + BackupExtension);
+        for (int i = 2; File.Exists(path); i++) path = Path.Combine(folder, $"{name}-{i}{BackupExtension}");
+        string tmp = path + ".tmp";
+        File.WriteAllBytes(tmp, data);
+        File.Move(tmp, path);
+
+        // Read it back and decrypt with the current key, so a bad USB stick is noticed now and not on restore day.
+        var check = ParseInner(ReadBackupBytes(path));
+        if (!TryDecrypt(check, _key!, out byte[] plain))
+            throw new IOException("The backup was written but couldn't be read back. Try another drive or folder.");
+        CryptographicOperations.ZeroMemory(plain);
+        return path;
+    }
+
+    static byte[] ReadBackupBytes(string path)
+    {
+        byte[] data = File.ReadAllBytes(path);
+        if (data.Length < BackupMagic.Length || !data.AsSpan(0, BackupMagic.Length).SequenceEqual(BackupMagic))
+            throw new InvalidDataException("That file isn't a TrayVault backup.");
+        return data[BackupMagic.Length..];
+    }
+
+    /// <summary>An opened backup: its entries plus the encrypted data (to adopt it as a new vault).</summary>
+    public sealed record Backup(List<Entry> Entries, byte[] Inner);
+
+    /// <summary>Opens a backup with the master password it was made with. Null = wrong password.</summary>
+    public static Backup? OpenBackup(string path, string password)
+    {
+        byte[] inner = ReadBackupBytes(path);
+        var file = ParseInner(inner);
+        byte[] key = Derive(password, file.Salt, file.Iterations);
+        try
+        {
+            if (!TryDecrypt(file, key, out byte[] plain)) return null;
+            try { return new Backup(JsonSerializer.Deserialize<VaultData>(plain)?.Entries ?? new(), inner); }
+            finally { CryptographicOperations.ZeroMemory(plain); }
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    /// <summary>Replaces the entries with the backup's (master password unchanged). Keeps vault.before-restore.dat.</summary>
+    public void RestoreEntries(Backup backup)
+    {
+        EnsureUnlocked();
+        File.Copy(FilePath, Path.ChangeExtension(FilePath, ".before-restore.dat"), overwrite: true);
+        Entries = backup.Entries;
+        Save();
+    }
+
+    /// <summary>First run on a new PC: the backup becomes the vault, with the backup's master password.</summary>
+    public bool CreateFromBackup(Backup backup, string password)
+    {
+        if (Exists) throw new InvalidOperationException("A vault already exists at " + FilePath);
+        WriteVaultFile(ProtectedData.Protect(backup.Inner, DpapiEntropy, DataProtectionScope.CurrentUser));
+        return TryUnlock(password);
     }
 
     public void Lock()

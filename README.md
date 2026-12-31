@@ -39,6 +39,14 @@ After that the lock screen asks for your fingerprint or face as soon as the pane
 - Your Windows Hello PIN also unlocks TrayVault (Windows always offers it).
 - Changing the master password asks for Windows Hello once more to keep it on. If Windows Hello is reset, TrayVault turns Hello unlock off and asks for the master password.
 
+## Backup and restore
+Settings → **Back up vault** saves an encrypted `TrayVault-backup-<date>.tvbackup` into a folder you pick
+(USB drives and other disks are suggested; cloud-synced folders such as OneDrive are refused).
+- A backup has no Windows-account layer, so it opens on any PC — but only with the master password you had when you made it. Make a new backup after changing your master password.
+- Every backup is read back and checked right after it's written.
+- **Restore from backup** (Settings) replaces your passwords with the backup's and keeps your current master password; the old vault is kept as `vault.before-restore.dat`.
+- On a new PC, the first-run screen has **Restore from a backup**: the backup becomes your vault, with its master password.
+
 ## Security
 - Vault file: `%APPDATA%\TrayVault\vault.dat` (previous version kept as `vault.dat.bak`). Nothing goes to the cloud.
 - Encryption: AES-256-GCM with a key derived from your master password (PBKDF2-SHA256, 600,000 iterations), then wrapped again with Windows DPAPI for your account. So the file only opens on this PC, under your Windows account, **and** with your master password. An admin who copies the file can't read it without your master password.

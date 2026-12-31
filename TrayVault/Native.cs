@@ -102,3 +102,92 @@ static class Startup
         else key.DeleteValue(ValueName, false);
     }
 }
+
+/// <summary>Small non-secret preferences (backup folder, last backup time) in HKCU\Software\TrayVault.</summary>
+static class AppSettings
+{
+    const string Key = @"Software\TrayVault";
+
+    public static string? Get(string name)
+    {
+        try { using var k = Registry.CurrentUser.OpenSubKey(Key); return k?.GetValue(name) as string; }
+        catch { return null; }
+    }
+
+    public static void Set(string name, string value)
+    {
+        try { using var k = Registry.CurrentUser.CreateSubKey(Key); k.SetValue(name, value); }
+        catch { /* not important enough to fail a backup */ }
+    }
+}
+
+/// <summary>Where backups can go: USB drives and other local disks, never cloud-synced folders.</summary>
+static class BackupPlaces
+{
+    public const string FolderName = "TrayVault Backups";
+
+    /// <summary>Suggested folders, labelled for chips. USB drives first.</summary>
+    public static List<(string Label, string Folder)> Suggestions()
+    {
+        var list = new List<(string, string)>();
+        string system = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        DriveInfo[] drives;
+        try { drives = DriveInfo.GetDrives(); } catch { drives = []; }
+        foreach (var d in drives.OrderBy(d => d.DriveType == DriveType.Removable ? 0 : 1))
+        {
+            try
+            {
+                if (!d.IsReady || string.Equals(d.Name, system, StringComparison.OrdinalIgnoreCase)) continue;
+                string letter = d.Name.TrimEnd('\\');
+                string label = d.DriveType switch
+                {
+                    DriveType.Removable => $"USB drive ({letter})",
+                    DriveType.Fixed => $"{(string.IsNullOrWhiteSpace(d.VolumeLabel) ? "Disk" : d.VolumeLabel)} ({letter})",
+                    _ => "",
+                };
+                if (label.Length > 0) list.Add((label, Path.Combine(d.Name, FolderName)));
+            }
+            catch { /* drive vanished */ }
+        }
+        string docs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), FolderName);
+        if (CloudName(docs) == null) list.Add(("Documents (this disk)", docs));
+        else list.Add(($"This PC ({system.TrimEnd('\\')})", Path.Combine(system, FolderName)));   // Documents syncs to the cloud
+        return list;
+    }
+
+    /// <summary>Name of the cloud service that syncs this folder, or null if it looks local.</summary>
+    public static string? CloudName(string path)
+    {
+        string full;
+        try { full = Path.GetFullPath(path).TrimEnd('\\') + "\\"; } catch { return null; }
+        foreach (var env in new[] { "OneDrive", "OneDriveCommercial", "OneDriveConsumer" })
+        {
+            string? root = Environment.GetEnvironmentVariable(env);
+            if (!string.IsNullOrEmpty(root) && full.StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+                return "OneDrive";
+        }
+        foreach (var (marker, name) in new[] { (@"\OneDrive", "OneDrive"), (@"\Dropbox\", "Dropbox"), (@"\Google Drive\", "Google Drive"),
+                                                (@"\My Drive\", "Google Drive"), (@"\iCloudDrive\", "iCloud"), (@"\iCloud Drive\", "iCloud"), (@"\Box\", "Box") })
+            if (full.Contains(marker, StringComparison.OrdinalIgnoreCase)) return name;
+        return null;
+    }
+
+    public static bool SameDisk(string a, string b) =>
+        string.Equals(Path.GetPathRoot(Path.GetFullPath(a)), Path.GetPathRoot(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Backups found in the given folders, newest first.</summary>
+    public static List<FileInfo> Find(IEnumerable<string> folders)
+    {
+        var found = new List<FileInfo>();
+        foreach (var f in folders.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (Directory.Exists(f))
+                    found.AddRange(new DirectoryInfo(f).GetFiles("*" + Vault.BackupExtension));
+            }
+            catch { /* unreadable folder */ }
+        }
+        return found.OrderByDescending(f => f.LastWriteTime).Take(8).ToList();
+    }
+}
